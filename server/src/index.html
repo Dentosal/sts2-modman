@@ -56,7 +56,7 @@ async function download(mod) {
   const res = await api(`/api/mods/${mod.user}/${mod.name}`);
   const a = document.createElement("a");
   a.href = URL.createObjectURL(await res.blob());
-  a.download = mod.name;
+  a.download = mod.name + ".zip";
   a.click();
   URL.revokeObjectURL(a.href);
 }
