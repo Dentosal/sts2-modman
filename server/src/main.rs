@@ -1,23 +1,24 @@
 use std::{
-    net::SocketAddr,
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
 
 use axum::{
     Form, Json, Router,
-    body::Bytes,
-    extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State},
+    extract::{ConnectInfo, FromRef, FromRequestParts, Path, State},
     http::{HeaderMap, StatusCode, header, request::Parts},
     response::{Html, IntoResponse, Response},
-    routing::get,
+    routing::{delete, get, put},
 };
 use clap::{Parser, Subcommand};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const MAX_MOD_SIZE: usize = 256 * 1024 * 1024;
+/// A client counts as online if it sent a heartbeat this recently.
+const ONLINE_SECS: i64 = 180;
 const INVITE_TTL_SECS: i64 = 7 * 24 * 3600;
 
 #[derive(Parser)]
@@ -35,6 +36,10 @@ enum Cmd {
     Serve {
         #[arg(long, env = "MODMAN_LISTEN", default_value = "127.0.0.1:8080")]
         listen: SocketAddr,
+        /// Take client addresses from X-Forwarded-For. Enable only behind a
+        /// reverse proxy that sets it, otherwise clients can spoof their address.
+        #[arg(long, env = "MODMAN_TRUST_PROXY")]
+        trust_proxy: bool,
     },
     /// Create a single-use signup link and print it
     Invite {
@@ -46,11 +51,36 @@ enum Cmd {
 
 type Db = Arc<Mutex<Connection>>;
 
+#[derive(Clone)]
+struct AppState {
+    db: Db,
+    trust_proxy: bool,
+}
+
+impl FromRef<AppState> for Db {
+    fn from_ref(state: &AppState) -> Db {
+        state.db.clone()
+    }
+}
+
+/// Applied in order; `PRAGMA user_version` records how many have run.
+const MIGRATIONS: &[&str] = &[
+    include_str!("migrations/1_init.sql"),
+    include_str!("migrations/2_p2p.sql"),
+    include_str!("migrations/3_copies.sql"),
+];
+
 fn open_db(path: &std::path::Path) -> rusqlite::Result<Connection> {
-    let conn = Connection::open(path)?;
+    let mut conn = Connection::open(path)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "foreign_keys", true)?;
-    conn.execute_batch(include_str!("schema.sql"))?;
+    let done: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(done as usize) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", i as u32 + 1)?;
+        tx.commit()?;
+    }
     Ok(conn)
 }
 
@@ -63,6 +93,11 @@ fn new_token() -> String {
 
 fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
+}
+
+/// 32 bytes as lowercase hex: the shape of both SHA-256 hashes and public keys.
+fn valid_hex32(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Usernames and mod names: 1-64 chars of [A-Za-z0-9_-].
@@ -104,12 +139,13 @@ fn err<T>(code: StatusCode, msg: &'static str) -> AppResult<T> {
 /// The user identified by the `Authorization: Bearer <token>` header.
 struct AuthUser {
     id: i64,
+    username: String,
 }
 
-impl FromRequestParts<Db> for AuthUser {
+impl FromRequestParts<AppState> for AuthUser {
     type Rejection = AppError;
 
-    async fn from_request_parts(parts: &mut Parts, db: &Db) -> AppResult<Self> {
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> AppResult<Self> {
         let unauthorized = AppError::Status(StatusCode::UNAUTHORIZED, "missing or invalid token");
         let Some(token) = parts
             .headers
@@ -119,16 +155,17 @@ impl FromRequestParts<Db> for AuthUser {
         else {
             return Err(unauthorized);
         };
-        let id = db
+        let user = state
+            .db
             .lock()
             .unwrap()
             .query_row(
-                "SELECT id FROM users WHERE token_hash = ?1",
+                "SELECT id, username FROM users WHERE token_hash = ?1",
                 [sha256_hex(token.as_bytes())],
-                |r| r.get(0),
+                |r| Ok(AuthUser { id: r.get(0)?, username: r.get(1)? }),
             )
             .optional()?;
-        id.map(|id| AuthUser { id }).ok_or(unauthorized)
+        user.ok_or(unauthorized)
     }
 }
 
@@ -231,101 +268,209 @@ The server only keeps a hash of it, so it cannot be recovered if you lose it.</p
     })
 }
 
+// ---- clients ----
+
+#[derive(Deserialize)]
+struct Heartbeat {
+    public_key: String,
+    name: String,
+    port: u16,
+    local_ip: Option<IpAddr>,
+    /// Mods this client can serve to peers right now: name -> sha256 of its copy.
+    #[serde(default)]
+    have: HashMap<String, String>,
+}
+
+/// Called periodically by each running client: registers it on first contact
+/// and keeps its address and online status current.
+async fn heartbeat(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(hb): Json<Heartbeat>,
+) -> AppResult<Json<serde_json::Value>> {
+    if !valid_hex32(&hb.public_key) {
+        return err(StatusCode::BAD_REQUEST, "public_key must be 64 lowercase hex chars");
+    }
+    if hb.name.is_empty() || hb.name.len() > 64 || hb.name.chars().any(char::is_control) {
+        return err(StatusCode::BAD_REQUEST, "name must be 1-64 printable chars");
+    }
+    if hb.port == 0 {
+        return err(StatusCode::BAD_REQUEST, "port must not be 0");
+    }
+    // Behind a reverse proxy the peer is the proxy; the entry it appended is last.
+    let forwarded = headers
+        .get("x-forwarded-for")
+        .filter(|_| state.trust_proxy)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit(',').next())
+        .and_then(|v| v.trim().parse::<IpAddr>().ok());
+    let public_ip = forwarded.unwrap_or(peer.ip()).to_canonical();
+
+    let mut conn = state.db.lock().unwrap();
+    let tx = conn.transaction()?;
+    // The WHERE clause makes this a no-op if the key belongs to another user.
+    let id: Option<i64> = tx
+        .query_row(
+            "INSERT INTO clients (user_id, public_key, name, public_ip, local_ip, port, last_seen)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch())
+             ON CONFLICT (public_key) DO UPDATE SET
+                 name = excluded.name, public_ip = excluded.public_ip,
+                 local_ip = excluded.local_ip, port = excluded.port, last_seen = unixepoch()
+             WHERE clients.user_id = excluded.user_id
+             RETURNING id",
+            params![
+                user.id,
+                hb.public_key,
+                hb.name,
+                public_ip.to_string(),
+                hb.local_ip.map(|ip| ip.to_string()),
+                hb.port
+            ],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(id) = id else {
+        return err(StatusCode::CONFLICT, "public key is registered to another user");
+    };
+    tx.execute("DELETE FROM copies WHERE client_id = ?1", [id])?;
+    for (name, sha256) in hb.have.iter().filter(|(_, sha256)| valid_hex32(sha256)) {
+        // Selects nothing, and so inserts nothing, for names that are not registered.
+        tx.execute(
+            "INSERT INTO copies (client_id, mod_id, sha256) SELECT ?1, id, ?3 FROM mods WHERE name = ?2",
+            params![id, name, sha256],
+        )?;
+    }
+    tx.commit()?;
+    Ok(Json(serde_json::json!({
+        "id": id, "username": user.username, "public_ip": public_ip,
+    })))
+}
+
+#[derive(Serialize)]
+struct ClientInfo {
+    id: i64,
+    user: String,
+    name: String,
+    public_key: String,
+    public_ip: String,
+    local_ip: Option<String>,
+    port: u16,
+    last_seen: i64,
+    online: bool,
+}
+
+async fn list_clients(_: AuthUser, State(db): State<Db>) -> AppResult<Json<Vec<ClientInfo>>> {
+    let conn = db.lock().unwrap();
+    let mut stmt = conn.prepare(
+        "SELECT c.id, u.username, c.name, c.public_key, c.public_ip, c.local_ip, c.port,
+                c.last_seen, c.last_seen > unixepoch() - ?1
+         FROM clients c JOIN users u ON u.id = c.user_id
+         ORDER BY u.username, c.name, c.id",
+    )?;
+    let clients = stmt
+        .query_map([ONLINE_SECS], |r| {
+            Ok(ClientInfo {
+                id: r.get(0)?,
+                user: r.get(1)?,
+                name: r.get(2)?,
+                public_key: r.get(3)?,
+                public_ip: r.get(4)?,
+                local_ip: r.get(5)?,
+                port: r.get(6)?,
+                last_seen: r.get(7)?,
+                online: r.get(8)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Json(clients))
+}
+
+/// Forget one of the caller's own clients. Mods it hosted are left without a host.
+async fn delete_client(
+    user: AuthUser,
+    State(db): State<Db>,
+    Path(id): Path<i64>,
+) -> AppResult<StatusCode> {
+    let deleted = db.lock().unwrap().execute(
+        "DELETE FROM clients WHERE id = ?1 AND user_id = ?2",
+        params![id, user.id],
+    )?;
+    if deleted == 0 {
+        return err(StatusCode::NOT_FOUND, "no such client");
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 // ---- mods ----
 
 #[derive(Serialize)]
 struct ModInfo {
-    user: String,
     name: String,
+    user: String,
+    /// Client id of the canonical source, if one is designated.
+    host: Option<i64>,
+    /// Ids of online clients that hold the current version and can serve it.
+    sources: Vec<i64>,
     version: Option<String>,
-    sha256: String,
-    size: i64,
+    /// Hash of the zip the host currently serves; null until first published.
+    sha256: Option<String>,
+    size: Option<i64>,
     updated_at: i64,
 }
 
 async fn list_mods(_: AuthUser, State(db): State<Db>) -> AppResult<Json<Vec<ModInfo>>> {
     let conn = db.lock().unwrap();
     let mut stmt = conn.prepare(
-        "SELECT u.username, m.name, m.version, m.sha256, length(m.data), m.updated_at
+        "SELECT m.name, u.username, m.host_client_id, m.version, m.sha256, m.size, m.updated_at,
+                (SELECT json_group_array(c.id)
+                 FROM copies cp JOIN clients c ON c.id = cp.client_id
+                 WHERE cp.mod_id = m.id AND cp.sha256 = m.sha256
+                   AND c.last_seen > unixepoch() - ?1)
          FROM mods m JOIN users u ON u.id = m.user_id
-         ORDER BY u.username, m.name",
+         ORDER BY m.name",
     )?;
     let mods = stmt
-        .query_map([], |r| {
+        .query_map([ONLINE_SECS], |r| {
+            let sources: String = r.get(7)?;
             Ok(ModInfo {
-                user: r.get(0)?,
-                name: r.get(1)?,
-                version: r.get(2)?,
-                sha256: r.get(3)?,
-                size: r.get(4)?,
-                updated_at: r.get(5)?,
+                name: r.get(0)?,
+                user: r.get(1)?,
+                host: r.get(2)?,
+                sources: serde_json::from_str(&sources).unwrap_or_default(),
+                version: r.get(3)?,
+                sha256: r.get(4)?,
+                size: r.get(5)?,
+                updated_at: r.get(6)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(Json(mods))
 }
 
-async fn download_mod(
-    _: AuthUser,
-    State(db): State<Db>,
-    Path((user, name)): Path<(String, String)>,
-) -> AppResult<Response> {
-    let row: Option<(String, Vec<u8>)> = db
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT m.sha256, m.data FROM mods m JOIN users u ON u.id = m.user_id
-             WHERE u.username = ?1 AND m.name = ?2",
-            [&user, &name],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((sha256, data)) = row else {
-        return err(StatusCode::NOT_FOUND, "no such mod");
-    };
-    Ok((
-        [
-            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-            (header::ETAG, format!("\"{sha256}\"")),
-        ],
-        data,
-    )
-        .into_response())
-}
-
-#[derive(Deserialize)]
-struct UploadParams {
-    version: Option<String>,
-}
-
-/// Upload (or replace) one of the caller's own mods. The body is the raw mod file.
-async fn upload_mod(
+/// Register a mod name for the caller. Idempotent for the owner.
+async fn register_mod(
     user: AuthUser,
     State(db): State<Db>,
     Path(name): Path<String>,
-    Query(q): Query<UploadParams>,
-    body: Bytes,
-) -> AppResult<Json<serde_json::Value>> {
+) -> AppResult<StatusCode> {
     if !valid_name(&name) {
         return err(StatusCode::BAD_REQUEST, "mod name must be 1-64 chars of [A-Za-z0-9_-]");
     }
-    if q.version.as_ref().is_some_and(|v| v.len() > 64) {
-        return err(StatusCode::BAD_REQUEST, "version too long");
-    }
-    if body.is_empty() {
-        return err(StatusCode::BAD_REQUEST, "empty body");
-    }
-    let sha256 = sha256_hex(&body);
-    db.lock().unwrap().execute(
-        "INSERT INTO mods (user_id, name, version, sha256, data) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT (user_id, name) DO UPDATE SET
-             version = excluded.version, sha256 = excluded.sha256,
-             data = excluded.data, updated_at = unixepoch()",
-        params![user.id, name, q.version, sha256, &body[..]],
+    let conn = db.lock().unwrap();
+    let created = conn.execute(
+        "INSERT INTO mods (user_id, name) VALUES (?1, ?2) ON CONFLICT (name) DO NOTHING",
+        params![user.id, name],
     )?;
-    Ok(Json(serde_json::json!({
-        "name": name, "version": q.version, "sha256": sha256, "size": body.len(),
-    })))
+    if created == 1 {
+        return Ok(StatusCode::CREATED);
+    }
+    let owner: i64 = conn.query_row("SELECT user_id FROM mods WHERE name = ?1", [&name], |r| r.get(0))?;
+    if owner != user.id {
+        return err(StatusCode::CONFLICT, "mod name is taken by another user");
+    }
+    Ok(StatusCode::OK)
 }
 
 async fn delete_mod(
@@ -338,9 +483,82 @@ async fn delete_mod(
         params![user.id, name],
     )?;
     if deleted == 0 {
-        return err(StatusCode::NOT_FOUND, "no such mod");
+        return err(StatusCode::NOT_FOUND, "no such mod of yours");
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct SetHost {
+    /// One of the caller's clients, or null to leave the mod without a host.
+    client_id: Option<i64>,
+}
+
+/// Designate which of the owner's clients is the canonical source of a mod.
+async fn set_host(
+    user: AuthUser,
+    State(db): State<Db>,
+    Path(name): Path<String>,
+    Json(body): Json<SetHost>,
+) -> AppResult<StatusCode> {
+    let updated = db.lock().unwrap().execute(
+        "UPDATE mods SET host_client_id = ?1
+         WHERE name = ?2 AND user_id = ?3
+           AND (?1 IS NULL OR EXISTS (SELECT 1 FROM clients WHERE id = ?1 AND user_id = ?3))",
+        params![body.client_id, name, user.id],
+    )?;
+    if updated == 0 {
+        return err(StatusCode::NOT_FOUND, "no such mod or client of yours");
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct Publish {
+    client_id: i64,
+    sha256: String,
+    size: i64,
+    version: Option<String>,
+}
+
+/// The hosting client announces what it currently serves.
+async fn publish_version(
+    user: AuthUser,
+    State(db): State<Db>,
+    Path(name): Path<String>,
+    Json(body): Json<Publish>,
+) -> AppResult<StatusCode> {
+    if !valid_hex32(&body.sha256) {
+        return err(StatusCode::BAD_REQUEST, "sha256 must be 64 lowercase hex chars");
+    }
+    if body.size <= 0 {
+        return err(StatusCode::BAD_REQUEST, "size must be positive");
+    }
+    if body.version.as_ref().is_some_and(|v| v.len() > 64) {
+        return err(StatusCode::BAD_REQUEST, "version too long");
+    }
+    let mut conn = db.lock().unwrap();
+    let tx = conn.transaction()?;
+    let updated = tx.execute(
+        "UPDATE mods SET version = ?1, sha256 = ?2, size = ?3, updated_at = unixepoch()
+         WHERE name = ?4 AND user_id = ?5 AND host_client_id = ?6",
+        params![body.version, body.sha256, body.size, name, user.id, body.client_id],
+    )?;
+    if updated == 0 {
+        return err(StatusCode::CONFLICT, "that client is not the host of this mod");
+    }
+    // The host holds what it just published; don't wait for its next heartbeat.
+    tx.execute(
+        "INSERT OR REPLACE INTO copies (client_id, mod_id, sha256)
+         SELECT ?1, id, ?2 FROM mods WHERE name = ?3",
+        params![body.client_id, body.sha256, name],
+    )?;
+    tx.commit()?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn me(user: AuthUser) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "username": user.username }))
 }
 
 #[tokio::main]
@@ -357,18 +575,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             println!("{}/signup/{token}", base_url.trim_end_matches('/'));
         }
-        Cmd::Serve { listen } => {
+        Cmd::Serve { listen, trust_proxy } => {
             let app = Router::new()
                 .route("/", get(async || Html(include_str!("index.html"))))
                 .route("/signup/{invite}", get(signup_form).post(signup))
+                .route("/api/me", get(me))
+                .route("/api/clients", get(list_clients).put(heartbeat))
+                .route("/api/clients/{id}", delete(delete_client))
                 .route("/api/mods", get(list_mods))
-                .route("/api/mods/{name}", axum::routing::put(upload_mod).delete(delete_mod))
-                .route("/api/mods/{user}/{name}", get(download_mod))
-                .layer(DefaultBodyLimit::max(MAX_MOD_SIZE))
-                .with_state(Arc::new(Mutex::new(conn)));
+                .route("/api/mods/{name}", put(register_mod).delete(delete_mod))
+                .route("/api/mods/{name}/host", put(set_host))
+                .route("/api/mods/{name}/version", put(publish_version))
+                .with_state(AppState { db: Arc::new(Mutex::new(conn)), trust_proxy });
             let listener = tokio::net::TcpListener::bind(listen).await?;
             eprintln!("listening on http://{listen}");
-            axum::serve(listener, app).await?;
+            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
         }
     }
     Ok(())

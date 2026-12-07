@@ -3,10 +3,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>sts2-modman</title>
 <style>
-  body { font: 15px/1.5 system-ui, sans-serif; max-width: 60rem; margin: 2rem auto; padding: 0 1rem; }
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 68rem; margin: 2rem auto; padding: 0 1rem; }
+  h2 { margin-top: 2rem; }
   table { border-collapse: collapse; width: 100%; }
-  th, td { text-align: left; padding: .35rem .75rem .35rem 0; border-bottom: 1px solid #8884; }
+  th, td { text-align: left; padding: .35rem .75rem .35rem 0; border-bottom: 1px solid #8884; vertical-align: top; }
   code { font-size: .85em; }
+  .muted { opacity: .6; }
+  .online::before, .offline::before { content: "● "; }
+  .online::before { color: #2a2; }
+  .offline::before { color: #999; }
   #error { color: #c33; }
   [hidden] { display: none; }
 </style>
@@ -16,24 +21,59 @@
   <label>API token <input id="token" type="password" size="40" required autofocus></label>
   <button>Save</button>
 </form>
+<p id="error"></p>
 
 <div id="main" hidden>
-  <p><button id="refresh">Refresh</button> <button id="reveal">Show token</button> <button id="logout">Forget token</button></p>
+  <p>
+    Signed in as <b id="username"></b>.
+    <button id="refresh">Refresh</button>
+    <button id="reveal">Show token</button>
+    <button id="logout">Forget token</button>
+  </p>
   <p id="tokenview" hidden>API token: <code id="tokentext"></code></p>
+
+  <h2>Mods</h2>
+  <p class="muted">
+    Mod files are not stored here. They travel directly between clients: the computer
+    that hosts a mod defines its current version, and any online computer that already
+    has that version can pass it on. To publish a mod, register its name
+    below, then tick it under “Host mods from this computer” in the tray menu of the
+    computer whose mods folder holds it.
+  </p>
   <table>
-    <thead><tr><th>User</th><th>Mod</th><th>Version</th><th>Size</th><th>Updated</th><th>SHA-256</th><th></th></tr></thead>
+    <thead><tr><th>Mod</th><th>Owner</th><th>Version</th><th>Size</th><th>Updated</th><th>SHA-256</th><th>Hosted by</th><th>Available from</th><th></th></tr></thead>
     <tbody id="mods"></tbody>
   </table>
-  <p id="empty" hidden>No mods uploaded yet.</p>
+  <p id="nomods" class="muted" hidden>No mods registered yet.</p>
+  <form id="register">
+    <p>
+      <label>Register a mod <input id="modname" pattern="[A-Za-z0-9_-]{1,64}" placeholder="Folder name in mods/" required></label>
+      <button>Register</button>
+    </p>
+  </form>
+
+  <h2>Clients</h2>
+  <table>
+    <thead><tr><th>User</th><th>Computer</th><th>Public address</th><th>LAN address</th><th>Public key</th><th>Last seen</th><th></th></tr></thead>
+    <tbody id="clients"></tbody>
+  </table>
+  <p id="noclients" class="muted" hidden>No clients have connected yet.</p>
 </div>
-<p id="error"></p>
 
 <script>
 const $ = id => document.getElementById(id);
 const getToken = () => localStorage.getItem("token");
+let username = null;
 
-async function api(path) {
-  const res = await fetch(path, { headers: { Authorization: "Bearer " + getToken() } });
+async function api(path, method = "GET", body) {
+  const res = await fetch(path, {
+    method,
+    headers: {
+      Authorization: "Bearer " + getToken(),
+      ...(body !== undefined && { "Content-Type": "application/json" }),
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
   if (res.status === 401) {
     localStorage.removeItem("token");
     show();
@@ -44,6 +84,7 @@ async function api(path) {
 }
 
 function fmtSize(n) {
+  if (n == null) return "";
   for (const unit of ["B", "KiB", "MiB"]) {
     if (n < 1024) return (unit === "B" ? n : n.toFixed(1)) + " " + unit;
     n /= 1024;
@@ -51,14 +92,33 @@ function fmtSize(n) {
   return n.toFixed(1) + " GiB";
 }
 
-// Downloads need the Authorization header, so a plain link won't do.
-async function download(mod) {
-  const res = await api(`/api/mods/${mod.user}/${mod.name}`);
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(await res.blob());
-  a.download = mod.name + ".zip";
-  a.click();
-  URL.revokeObjectURL(a.href);
+const fmtTime = t => new Date(t * 1000).toLocaleString();
+const hostPort = (ip, port) => (ip.includes(":") ? `[${ip}]` : ip) + ":" + port;
+
+function el(tag, text, className) {
+  const e = document.createElement(tag);
+  if (text != null) e.textContent = text;
+  if (className) e.className = className;
+  return e;
+}
+
+function shortHex(hex) {
+  const code = el("code", hex.slice(0, 12));
+  code.title = hex;
+  return code;
+}
+
+function button(label, onclick) {
+  const b = el("button", label);
+  b.onclick = guard(onclick);
+  return b;
+}
+
+// Builds a table row from cells that are either strings or DOM nodes.
+function row(cells) {
+  const tr = document.createElement("tr");
+  for (const c of cells) tr.insertCell().append(c || "");
+  return tr;
 }
 
 function guard(fn) {
@@ -68,28 +128,55 @@ function guard(fn) {
   };
 }
 
-const load = guard(async () => {
-  const mods = await (await api("/api/mods")).json();
-  $("empty").hidden = mods.length > 0;
+async function render() {
+  const [me, mods, clients] = await Promise.all(
+    ["/api/me", "/api/mods", "/api/clients"].map(async p => (await api(p)).json()));
+  username = me.username;
+  $("username").textContent = username;
+  const clientById = new Map(clients.map(c => [c.id, c]));
+
+  $("nomods").hidden = mods.length > 0;
   $("mods").replaceChildren(...mods.map(mod => {
-    const tr = document.createElement("tr");
-    const cell = text => { const td = tr.insertCell(); td.textContent = text; return td; };
-    cell(mod.user);
-    cell(mod.name);
-    cell(mod.version ?? "");
-    cell(fmtSize(mod.size));
-    cell(new Date(mod.updated_at * 1000).toLocaleString());
-    const hash = document.createElement("code");
-    hash.textContent = mod.sha256.slice(0, 12);
-    hash.title = mod.sha256;
-    cell("").append(hash);
-    const btn = document.createElement("button");
-    btn.textContent = "Download";
-    btn.onclick = guard(() => download(mod));
-    cell("").append(btn);
-    return tr;
+    const host = clientById.get(mod.host);
+    const hostCell = host
+      ? el("span", `${host.name}`, host.online ? "online" : "offline")
+      : el("span", "no host", "muted");
+    if (host) hostCell.title = host.online ? "online" : "offline since " + fmtTime(host.last_seen);
+    return row([
+      mod.name,
+      mod.user,
+      mod.version,
+      fmtSize(mod.size),
+      mod.sha256 ? fmtTime(mod.updated_at) : el("span", "not published yet", "muted"),
+      mod.sha256 && shortHex(mod.sha256),
+      hostCell,
+      mod.sources.length
+        ? mod.sources.map(id => clientById.get(id)?.name ?? "?").join(", ")
+        : mod.sha256 && el("span", "nobody online", "muted"),
+      mod.user === username && button("Delete", async () => {
+        if (!confirm(`Delete ${mod.name}? Clients will remove their synced copies.`)) return;
+        await api(`/api/mods/${mod.name}`, "DELETE");
+        await render();
+      }),
+    ]);
   }));
-});
+
+  $("noclients").hidden = clients.length > 0;
+  $("clients").replaceChildren(...clients.map(c => row([
+    c.user,
+    el("span", c.name, c.online ? "online" : "offline"),
+    hostPort(c.public_ip, c.port),
+    c.local_ip && hostPort(c.local_ip, c.port),
+    shortHex(c.public_key),
+    c.online ? "online" : fmtTime(c.last_seen),
+    c.user === username && button("Remove", async () => {
+      if (!confirm(`Remove ${c.name}? Mods it hosts are left without a host. It registers again if it is still running.`)) return;
+      await api(`/api/clients/${c.id}`, "DELETE");
+      await render();
+    }),
+  ])));
+}
+const load = guard(render);
 
 function setReveal(on) {
   $("tokenview").hidden = !on;
@@ -109,11 +196,20 @@ $("login").onsubmit = e => {
   e.preventDefault();
   localStorage.setItem("token", $("token").value.trim());
   $("token").value = "";
-  $("error").textContent = "";
   show();
+};
+$("register").onsubmit = e => {
+  e.preventDefault();
+  guard(async () => {
+    await api(`/api/mods/${$("modname").value}`, "PUT");
+    $("modname").value = "";
+    await render();
+  })();
 };
 $("logout").onclick = () => { localStorage.removeItem("token"); show(); };
 $("reveal").onclick = () => setReveal($("tokenview").hidden);
 $("refresh").onclick = load;
+// Keep online status fresh while the page is open, without wiping a shown error.
+setInterval(() => { if (getToken() && !document.hidden) render().catch(() => {}); }, 30000);
 show();
 </script>

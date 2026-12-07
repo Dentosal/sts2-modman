@@ -1,26 +1,40 @@
-//! System tray client: periodically syncs mods from the server into the game.
+//! System tray client: keeps mods in sync with the group, peer to peer.
 //!
-//! `modman-client --once` runs a single sync without the tray and prints the result.
+//! `modman-client --headless` runs the same loop without the tray and prints
+//! each status line; `--once` does a single sync and exits.
 
 // No console window on Windows.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod api;
+mod config;
+mod p2p;
 mod sync;
 
 use std::{
     process::Command,
     sync::{Arc, mpsc},
     thread,
+    time::Duration,
 };
 
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIconBuilder};
 
+use sync::{Outcome, Syncer};
+
+/// Sent to the event loop.
 enum UserEvent {
     Menu(MenuEvent),
-    Status(String),
+    Synced(Outcome),
+}
+
+/// Sent to the sync worker.
+enum Request {
+    SyncNow,
+    SetHost(String, bool),
 }
 
 /// A plain orange spire (triangle), drawn in code to avoid shipping an image.
@@ -38,7 +52,7 @@ fn icon() -> Icon {
 }
 
 fn edit_config() -> anyhow::Result<()> {
-    let path = sync::config_path()?;
+    let path = config::config_path()?;
     // .toml often has no associated application, so name a text editor.
     if cfg!(target_os = "macos") {
         Command::new("open").arg("-t").arg(&path).spawn()?;
@@ -50,10 +64,95 @@ fn edit_config() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Sync at startup, then on every poll interval or request, reporting each
+/// result to `report`. Returns when `requests` is closed, or after one sync if
+/// there is no request channel at all.
+fn sync_loop(requests: Option<mpsc::Receiver<Request>>, report: impl Fn(Outcome)) {
+    let mut syncer = None;
+    let mut note = None;
+    loop {
+        // Starting fails only on local trouble (config dir, sockets); keep trying.
+        if syncer.is_none() {
+            syncer = Syncer::start().map_err(|e| note = Some(format!("Error: {e:#}"))).ok();
+        }
+        let mut outcome = match &mut syncer {
+            Some(syncer) => syncer.run(),
+            None => Outcome { status: String::new(), poll: Duration::from_secs(60), my_mods: Vec::new() },
+        };
+        // A failed request is shown ahead of the regular status.
+        if let Some(note) = note.take() {
+            outcome.status = [note, outcome.status].join(" · ").trim_end_matches(" · ").to_string();
+        }
+        let poll = outcome.poll;
+        report(outcome);
+
+        let Some(requests) = &requests else { return };
+        match requests.recv_timeout(poll) {
+            Ok(Request::SetHost(name, host)) => {
+                if let Some(Err(e)) = syncer.as_mut().map(|s| s.set_host(&name, host)) {
+                    note = Some(format!("Error: {e:#}"));
+                }
+            }
+            Ok(Request::SyncNow) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// The "Host mods from this computer" submenu: one tickable entry per mod the
+/// user has registered.
+struct HostMenu {
+    submenu: Submenu,
+    placeholder: MenuItem,
+    items: Vec<(String, CheckMenuItem)>,
+}
+
+impl HostMenu {
+    fn new() -> Self {
+        let submenu = Submenu::new("Host mods from this computer", true);
+        let placeholder = MenuItem::new("Register a mod in the web UI first", false, None);
+        let _ = submenu.append(&placeholder);
+        HostMenu { submenu, placeholder, items: Vec::new() }
+    }
+
+    fn update(&mut self, mods: &[(String, bool)]) {
+        let unchanged = self.items.iter().map(|(name, _)| name).eq(mods.iter().map(|(name, _)| name));
+        if !unchanged {
+            let _ = self.submenu.remove(&self.placeholder);
+            for (_, item) in self.items.drain(..) {
+                let _ = self.submenu.remove(&item);
+            }
+            for (name, hosted) in mods {
+                let item = CheckMenuItem::new(name, true, *hosted, None);
+                let _ = self.submenu.append(&item);
+                self.items.push((name.clone(), item));
+            }
+            if mods.is_empty() {
+                let _ = self.submenu.append(&self.placeholder);
+            }
+        }
+        // Always re-apply: a click toggles the tick before the server has agreed.
+        for ((_, item), (_, hosted)) in self.items.iter().zip(mods) {
+            item.set_checked(*hosted);
+        }
+    }
+
+    /// If `event` is a click on one of the mods, its name and new ticked state.
+    fn clicked(&self, event: &MenuEvent) -> Option<(String, bool)> {
+        let (name, item) = self.items.iter().find(|(_, item)| event.id == *item.id())?;
+        Some((name.clone(), item.is_checked()))
+    }
+}
+
 fn main() {
-    if std::env::args().any(|a| a == "--once") {
-        println!("{}", sync::run().0);
-        return;
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--once") {
+        return sync_loop(None, |outcome| println!("{}", outcome.status));
+    }
+    if args.iter().any(|a| a == "--headless") {
+        // Hold the sender so the loop runs until the process is killed.
+        let (_keep_open, requests) = mpsc::channel();
+        return sync_loop(Some(requests), |outcome| println!("{}", outcome.status));
     }
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
@@ -70,23 +169,18 @@ fn main() {
         let _ = proxy.send_event(UserEvent::Menu(event));
     })));
 
-    // Sync worker: runs at startup, then on every poll interval or "Sync now".
-    let (sync_now, wake) = mpsc::channel::<()>();
+    let (to_worker, requests) = mpsc::channel();
     let proxy = event_loop.create_proxy();
     thread::spawn(move || {
-        loop {
-            let _ = proxy.send_event(UserEvent::Status("Syncing…".into()));
-            let (status, poll) = sync::run();
-            let _ = proxy.send_event(UserEvent::Status(status));
-            if wake.recv_timeout(poll) == Err(mpsc::RecvTimeoutError::Disconnected) {
-                break;
-            }
-            while wake.try_recv().is_ok() {}
-        }
+        sync_loop(Some(requests), |outcome| {
+            let _ = proxy.send_event(UserEvent::Synced(outcome));
+        })
     });
 
     let status_item = MenuItem::new("Starting…", false, None);
     let sync_item = MenuItem::new("Sync now", true, None);
+    let mut host_menu = HostMenu::new();
+    let web_item = MenuItem::new("Open web UI", true, None);
     let mods_item = MenuItem::new("Open mods folder", true, None);
     let config_item = MenuItem::new("Edit config", true, None);
     let quit_item = MenuItem::new("Quit", true, None);
@@ -94,6 +188,9 @@ fn main() {
         &status_item,
         &PredefinedMenuItem::separator(),
         &sync_item,
+        &host_menu.submenu,
+        &PredefinedMenuItem::separator(),
+        &web_item,
         &mods_item,
         &config_item,
         &PredefinedMenuItem::separator(),
@@ -117,16 +214,22 @@ fn main() {
                 let builder = builder.with_icon(icon());
                 tray = Some(builder.build().expect("create tray icon"));
             }
-            Event::UserEvent(UserEvent::Status(status)) => {
+            Event::UserEvent(UserEvent::Synced(outcome)) => {
                 if let Some(tray) = &tray {
-                    let _ = tray.set_tooltip(Some(format!("sts2-modman: {status}")));
+                    let _ = tray.set_tooltip(Some(format!("sts2-modman: {}", outcome.status)));
                 }
-                status_item.set_text(status);
+                status_item.set_text(&outcome.status);
+                host_menu.update(&outcome.my_mods);
             }
             Event::UserEvent(UserEvent::Menu(event)) => {
                 let result = if event.id == *sync_item.id() {
-                    let _ = sync_now.send(());
+                    let _ = to_worker.send(Request::SyncNow);
                     Ok(())
+                } else if let Some((name, host)) = host_menu.clicked(&event) {
+                    let _ = to_worker.send(Request::SetHost(name, host));
+                    Ok(())
+                } else if event.id == *web_item.id() {
+                    sync::server_url().and_then(|url| Ok(open::that(url)?))
                 } else if event.id == *mods_item.id() {
                     sync::mods_dir().and_then(|dir| Ok(open::that(dir)?))
                 } else if event.id == *config_item.id() {
