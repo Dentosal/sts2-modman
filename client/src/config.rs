@@ -12,10 +12,10 @@ use serde::{Deserialize, Serialize};
 const CONFIG_TEMPLATE: &str = r#"# sts2-modman client configuration. Re-read on every sync, no restart needed
 # (except listen_port).
 
-# Base URL of the mod server.
+# Base URL of the mod server, and your API token. The easy way to set both:
+# press "Copy client config" in the web UI, then choose "Apply config from
+# clipboard" in the tray menu.
 server = "https://mods.example.com"
-
-# Your API token (shown at signup, or under "Show token" in the web UI).
 token = ""
 
 # Where the game loads mods from. Only needed if the game is not in the
@@ -52,7 +52,7 @@ impl Config {
         let config: Config = toml::from_str(&fs::read_to_string(&path)?)
             .with_context(|| format!("invalid config {}", path.display()))?;
         if config.token.is_empty() {
-            bail!("not configured: set server and token via \"Edit config\"");
+            bail!("not configured: copy the client config in the web UI, then choose \"Apply config from clipboard\"");
         }
         Ok(config)
     }
@@ -117,6 +117,45 @@ pub fn config_path() -> Result<PathBuf> {
     Ok(path)
 }
 
+/// The server URL and token, as copied by the web UI's "Copy client config" button.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pasted {
+    server: String,
+    token: String,
+}
+
+/// Set `server` and `token` in the config text from a pasted snippet, leaving
+/// every other setting and comment as it is.
+fn merge_pasted(config: &str, pasted: &str) -> Result<String> {
+    let pasted = toml::from_str::<Pasted>(pasted)
+        .ok()
+        .filter(|p| p.server.starts_with("http://") || p.server.starts_with("https://"))
+        .filter(|p| !p.token.is_empty() && p.token.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .context("the clipboard does not hold a config copied from the web UI")?;
+    let mut doc: toml_edit::DocumentMut = config.parse().context("the existing config is not valid TOML")?;
+    for (key, new) in [("server", pasted.server), ("token", pasted.token)] {
+        let mut new = toml_edit::Value::from(new);
+        // Carry over spacing and any trailing comment of the value being replaced.
+        if let Some(old) = doc.get(key).and_then(|item| item.as_value()) {
+            *new.decor_mut() = old.decor().clone();
+        }
+        doc[key] = toml_edit::Item::Value(new);
+    }
+    Ok(doc.to_string())
+}
+
+/// Take the server URL and token from the clipboard and save them to the config file.
+pub fn apply_clipboard() -> Result<()> {
+    let text = arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.get_text())
+        .context("the clipboard holds no text")?;
+    let path = config_path()?;
+    let merged = merge_pasted(&fs::read_to_string(&path)?, &text)?;
+    fs::write(&path, merged)?;
+    Ok(())
+}
+
 fn default_mods_dir() -> Option<PathBuf> {
     let game = "steamapps/common/Slay the Spire 2";
     if cfg!(target_os = "macos") {
@@ -165,4 +204,46 @@ fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.open(path)?.write_all(data)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PASTED: &str = "server = \"https://mods.test\"\ntoken = \"abc123\"\n";
+
+    #[test]
+    fn pasting_into_the_template_yields_a_working_config() {
+        let merged = merge_pasted(CONFIG_TEMPLATE, PASTED).unwrap();
+        let config: Config = toml::from_str(&merged).unwrap();
+        assert_eq!((config.server.as_str(), config.token.as_str()), ("https://mods.test", "abc123"));
+        // Nothing but the two values changed.
+        let expected = CONFIG_TEMPLATE
+            .replace("\"https://mods.example.com\"", "\"https://mods.test\"")
+            .replace("token = \"\"", "token = \"abc123\"");
+        assert_eq!(merged, expected);
+    }
+
+    #[test]
+    fn pasting_keeps_other_settings_and_adds_missing_keys() {
+        let existing = "# mine\nmods_dir = \"/games/mods\"\ntoken = \"old\" # note\n";
+        let merged = merge_pasted(existing, PASTED).unwrap();
+        assert!(merged.contains("# mine\nmods_dir = \"/games/mods\"\n"), "{merged}");
+        assert!(merged.contains("token = \"abc123\" # note"), "{merged}");
+        assert!(merged.contains("server = \"https://mods.test\""), "{merged}");
+    }
+
+    #[test]
+    fn unrelated_clipboard_content_is_rejected() {
+        for text in [
+            "",
+            "hello world",
+            "server = \"https://mods.test\"",
+            "server = \"ftp://mods.test\"\ntoken = \"abc\"",
+            "server = \"https://mods.test\"\ntoken = \"a b\"",
+            "server = \"https://mods.test\"\ntoken = \"abc\"\nmods_dir = \"/\"",
+        ] {
+            assert!(merge_pasted(CONFIG_TEMPLATE, text).is_err(), "{text:?}");
+        }
+    }
 }

@@ -27,6 +27,7 @@
   <p>
     Signed in as <b id="username"></b>.
     <button id="refresh">Refresh</button>
+    <button id="copyconfig" title="Copies the server address and your token. Then choose “Apply config from clipboard” in the client's tray menu.">Copy client config</button>
     <button id="reveal">Show token</button>
     <button id="logout">Forget token</button>
   </p>
@@ -209,6 +210,20 @@ $("register").onsubmit = e => {
 };
 $("logout").onclick = () => { localStorage.removeItem("token"); show(); };
 $("reveal").onclick = () => setReveal($("tokenview").hidden);
+$("copyconfig").onclick = guard(async () => {
+  // JSON string syntax is also valid TOML for these values.
+  const config = `server = ${JSON.stringify(location.origin)}\ntoken = ${JSON.stringify(getToken())}\n`;
+  try {
+    await navigator.clipboard.writeText(config);
+  } catch {
+    // The clipboard API needs HTTPS (or localhost); fall back to manual copying.
+    prompt("Copy this, then choose “Apply config from clipboard” in the client's tray menu:", config);
+    return;
+  }
+  const button = $("copyconfig");
+  button.textContent = "Copied. Now apply it from the tray menu";
+  setTimeout(() => { button.textContent = "Copy client config"; }, 4000);
+});
 $("refresh").onclick = load;
 // Keep online status fresh while the page is open, without wiping a shown error.
 setInterval(() => { if (getToken() && !document.hidden) render().catch(() => {}); }, 30000);

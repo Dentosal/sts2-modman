@@ -199,6 +199,7 @@ fn main() {
     let mut host_menu = HostMenu::new();
     let web_item = MenuItem::new("Open web UI", true, None);
     let mods_item = MenuItem::new("Open mods folder", true, None);
+    let paste_item = MenuItem::new("Apply config from clipboard", true, None);
     let config_item = MenuItem::new("Edit config", true, None);
     let quit_item = MenuItem::new("Quit", true, None);
     let menu = Menu::with_items(&[
@@ -209,6 +210,8 @@ fn main() {
         &PredefinedMenuItem::separator(),
         &web_item,
         &mods_item,
+        &PredefinedMenuItem::separator(),
+        &paste_item,
         &config_item,
         &PredefinedMenuItem::separator(),
         &quit_item,
@@ -249,6 +252,9 @@ fn main() {
                     sync::server_url().and_then(|url| Ok(open::that(url)?))
                 } else if event.id == *mods_item.id() {
                     sync::mods_dir().and_then(|dir| Ok(open::that(dir)?))
+                } else if event.id == *paste_item.id() {
+                    // Sync straight away so the status line shows whether it worked.
+                    config::apply_clipboard().map(|()| drop(to_worker.send(Request::SyncNow)))
                 } else if event.id == *config_item.id() {
                     edit_config()
                 } else {
