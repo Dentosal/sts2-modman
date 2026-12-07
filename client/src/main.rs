@@ -1,7 +1,8 @@
 //! System tray client: keeps mods in sync with the group, peer to peer.
 //!
 //! `modman-client --headless` runs the same loop without the tray and prints
-//! each status line; `--once` does a single sync and exits.
+//! each status line; `--once` does a single sync and exits. With `--headless`,
+//! `--host NAME` and `--unhost NAME` do what ticking a mod in the tray does.
 
 // No console window on Windows.
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -77,7 +78,7 @@ fn sync_loop(requests: Option<mpsc::Receiver<Request>>, report: impl Fn(Outcome)
         }
         let mut outcome = match &mut syncer {
             Some(syncer) => syncer.run(),
-            None => Outcome { status: String::new(), poll: Duration::from_secs(60), my_mods: Vec::new() },
+            None => Outcome { status: String::new(), poll: Duration::from_secs(60), hostable: Vec::new() },
         };
         // A failed request is shown ahead of the regular status.
         if let Some(note) = note.take() {
@@ -99,8 +100,8 @@ fn sync_loop(requests: Option<mpsc::Receiver<Request>>, report: impl Fn(Outcome)
     }
 }
 
-/// The "Host mods from this computer" submenu: one tickable entry per mod the
-/// user has registered.
+/// The "Host mods from this computer" submenu: one tickable entry per folder
+/// in the game's mods directory that the user could publish.
 struct HostMenu {
     submenu: Submenu,
     placeholder: MenuItem,
@@ -110,7 +111,7 @@ struct HostMenu {
 impl HostMenu {
     fn new() -> Self {
         let submenu = Submenu::new("Host mods from this computer", true);
-        let placeholder = MenuItem::new("Register a mod in the web UI first", false, None);
+        let placeholder = MenuItem::new("No mods of your own in the mods folder", false, None);
         let _ = submenu.append(&placeholder);
         HostMenu { submenu, placeholder, items: Vec::new() }
     }
@@ -146,13 +147,29 @@ impl HostMenu {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let print = |outcome: Outcome| {
+        println!("{}", outcome.status);
+        let hostable: Vec<String> = outcome
+            .hostable
+            .iter()
+            .map(|(name, hosted)| format!("{name}{}", if *hosted { " (hosting)" } else { "" }))
+            .collect();
+        println!("  can host: {}", hostable.join(", "));
+    };
     if args.iter().any(|a| a == "--once") {
-        return sync_loop(None, |outcome| println!("{}", outcome.status));
+        return sync_loop(None, print);
     }
     if args.iter().any(|a| a == "--headless") {
-        // Hold the sender so the loop runs until the process is killed.
-        let (_keep_open, requests) = mpsc::channel();
-        return sync_loop(Some(requests), |outcome| println!("{}", outcome.status));
+        // Holding the sender keeps the loop running until the process is killed.
+        let (to_worker, requests) = mpsc::channel();
+        for pair in args.windows(2) {
+            match pair[0].as_str() {
+                "--host" => drop(to_worker.send(Request::SetHost(pair[1].clone(), true))),
+                "--unhost" => drop(to_worker.send(Request::SetHost(pair[1].clone(), false))),
+                _ => {}
+            }
+        }
+        return sync_loop(Some(requests), print);
     }
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
@@ -219,7 +236,7 @@ fn main() {
                     let _ = tray.set_tooltip(Some(format!("sts2-modman: {}", outcome.status)));
                 }
                 status_item.set_text(&outcome.status);
-                host_menu.update(&outcome.my_mods);
+                host_menu.update(&outcome.hostable);
             }
             Event::UserEvent(UserEvent::Menu(event)) => {
                 let result = if event.id == *sync_item.id() {

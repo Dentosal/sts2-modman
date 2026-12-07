@@ -94,8 +94,8 @@ impl fmt::Display for Summary {
 pub struct Outcome {
     pub status: String,
     pub poll: Duration,
-    /// The user's own registered mods and whether this computer hosts each.
-    pub my_mods: Vec<(String, bool)>,
+    /// Mods this computer could host, by name, and whether it currently does.
+    pub hostable: Vec<(String, bool)>,
 }
 
 /// Same rule the server enforces; re-checked here because the name becomes a path.
@@ -219,6 +219,28 @@ fn pack(dir: &Path, name: &str, files: &Fingerprint, cache_dir: &Path) -> Result
     Ok(Packed { sha256: hex::encode(Sha256::digest(&zip)), size: zip.len() as u64, version })
 }
 
+/// What to offer in the "host" menu: every folder in the mods directory that
+/// the user could publish, i.e. whose name is unregistered or registered to
+/// them. That leaves out other people's mods synced to this computer. Mods
+/// already hosted here are always listed, so they can be unticked even if the
+/// folder has gone missing.
+fn hostable_mods(mods_dir: &Path, mods: &[RemoteMod], me: &Me) -> Result<Vec<(String, bool)>> {
+    let mut hostable = BTreeMap::new();
+    for entry in fs::read_dir(mods_dir)?.flatten() {
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if !valid_name(&name) || !entry.path().is_dir() {
+            continue;
+        }
+        if mods.iter().find(|m| m.name == name).is_none_or(|m| m.user == me.username) {
+            hostable.insert(name, false);
+        }
+    }
+    for m in mods.iter().filter(|m| m.host == Some(me.id)) {
+        hostable.insert(m.name.clone(), true);
+    }
+    Ok(hostable.into_iter().collect())
+}
+
 pub struct Syncer {
     identity: Identity,
     public_key: String,
@@ -254,26 +276,29 @@ impl Syncer {
         })
     }
 
-    /// Make this computer the canonical source of one of the user's mods, or stop being it.
+    /// Make this computer the canonical source of a mod in its mods folder,
+    /// registering the name for the user if needed; or stop being the source.
     pub fn set_host(&mut self, name: &str, host: bool) -> Result<()> {
         let config = Config::load()?;
         let id = self.client_id.context("not connected to the server yet")?;
+        let server = Server::new(&config);
         if host {
             let dir = config.mods_dir()?.join(name);
             ensure!(dir.is_dir(), "cannot host {name}: no folder {}", dir.display());
+            server.register(name)?;
         }
-        Server::new(&config).set_host(name, host.then_some(id))
+        server.set_host(name, host.then_some(id))
     }
 
     pub fn run(&mut self) -> Outcome {
         let config = Config::load();
         let poll = config::poll_interval(config.as_ref().ok());
-        let mut my_mods = Vec::new();
-        let status = match config.and_then(|config| self.sync(&config, &mut my_mods)) {
+        let mut hostable = Vec::new();
+        let status = match config.and_then(|config| self.sync(&config, &mut hostable)) {
             Ok(summary) => summary.to_string(),
             Err(e) => format!("Error: {e:#}"),
         };
-        Outcome { status, poll, my_mods }
+        Outcome { status, poll, hostable }
     }
 
     /// Everything this client can serve right now: mods it hosts, plus
@@ -338,7 +363,7 @@ impl Syncer {
         last_error.map_or(Ok(None), Err)
     }
 
-    fn sync(&mut self, config: &Config, my_mods: &mut Vec<(String, bool)>) -> Result<Summary> {
+    fn sync(&mut self, config: &Config, hostable: &mut Vec<(String, bool)>) -> Result<Summary> {
         let mods_dir = config.mods_dir()?;
         let cache_dir = config::app_dir()?.join("cache");
         fs::create_dir_all(&cache_dir)?;
@@ -366,11 +391,7 @@ impl Syncer {
 
         let mut summary = Summary::default();
         let is_hosted_here = |m: &RemoteMod| m.host == Some(me.id);
-        for m in &mods {
-            if m.user == me.username {
-                my_mods.push((m.name.clone(), is_hosted_here(m)));
-            }
-        }
+        *hostable = hostable_mods(&mods_dir, &mods, &me)?;
         let (hosted_here, others): (Vec<_>, Vec<_>) =
             mods.iter().filter(|m| valid_name(&m.name)).partition(|m| is_hosted_here(m));
 

@@ -117,6 +117,13 @@ impl Server {
         self.get("/api/clients")
     }
 
+    /// Claim a mod name for this user. Succeeds if they already own it.
+    pub fn register(&self, name: &str) -> Result<()> {
+        let req = self.agent.put(format!("{}/api/mods/{name}", self.base)).header("Authorization", &self.auth);
+        Self::check(req.send_empty())?;
+        Ok(())
+    }
+
     pub fn set_host(&self, name: &str, client_id: Option<i64>) -> Result<()> {
         self.put(&format!("/api/mods/{name}/host"), serde_json::json!({ "client_id": client_id }))?;
         Ok(())

@@ -36,9 +36,10 @@
   <p class="muted">
     Mod files are not stored here. They travel directly between clients: the computer
     that hosts a mod defines its current version, and any online computer that already
-    has that version can pass it on. To publish a mod, register its name
-    below, then tick it under “Host mods from this computer” in the tray menu of the
-    computer whose mods folder holds it.
+    has that version can pass it on. To publish a mod, tick it under
+    “Host mods from this computer” in the tray menu of the computer whose mods folder
+    holds it. That registers the name too; the form below only reserves a name ahead
+    of time.
   </p>
   <table>
     <thead><tr><th>Mod</th><th>Owner</th><th>Version</th><th>Size</th><th>Updated</th><th>SHA-256</th><th>Hosted by</th><th>Available from</th><th></th></tr></thead>
@@ -47,8 +48,8 @@
   <p id="nomods" class="muted" hidden>No mods registered yet.</p>
   <form id="register">
     <p>
-      <label>Register a mod <input id="modname" pattern="[A-Za-z0-9_-]{1,64}" placeholder="Folder name in mods/" required></label>
-      <button>Register</button>
+      <label>Reserve a mod name <input id="modname" pattern="[A-Za-z0-9_-]{1,64}" placeholder="Folder name in mods/" required></label>
+      <button>Reserve</button>
     </p>
   </form>
 
