@@ -2,11 +2,12 @@
 //! mods this computer hosts, and fetch everything else from any online
 //! computer that has the current version.
 //!
-//! Nothing here runs on a timer. A check (which changes nothing and only
-//! reports what a sync would do) runs at startup and when the tray icon is
-//! used; publishing and fetching happen only when the user asks. Meanwhile a
-//! background connection to the server keeps this client listed as online so
-//! peers can fetch from it.
+//! Nothing here runs on a timer. Mods hosted here are published at startup
+//! and whenever their folder changes on disk. A check (which changes nothing
+//! and only reports what a sync would do) runs when the tray icon is used;
+//! fetching happens only when the user asks. Meanwhile a background
+//! connection to the server keeps this client listed as online so peers can
+//! fetch from it.
 //!
 //! A mod lives in `<mods_dir>/<mod name>/`. For a mod this client hosts, that
 //! folder is the source of truth and is only ever read. For other mods, only
@@ -37,6 +38,7 @@ use sha2::{Digest, Sha256};
 use crate::api::{Announce, Me, Publish, RemoteClient, RemoteMod, Server};
 use crate::config::{self, Config, Identity};
 use crate::p2p::{self, Served, Shared};
+use crate::watch::Watcher;
 
 const MAX_MOD_SIZE: u64 = 256 * 1024 * 1024;
 
@@ -353,11 +355,15 @@ pub struct Syncer {
     identity: Identity,
     announcer: Announcer,
     shared: Arc<Shared>,
+    /// Reports changes to the folders of mods hosted here.
+    watcher: Watcher,
 }
 
 impl Syncer {
     /// Load this computer's identity, start accepting peers, and go online.
-    pub fn start() -> Result<Syncer> {
+    /// `on_hosted_change` is called, from another thread, when the folder of a
+    /// mod hosted here has changed and should be published.
+    pub fn start(on_hosted_change: impl Fn() + Send + 'static) -> Result<Syncer> {
         let identity = Identity::load_or_create()?;
         // The port only matters once configured, but the listener must exist
         // before the first announcement advertises it.
@@ -382,6 +388,7 @@ impl Syncer {
             identity,
             announcer,
             shared,
+            watcher: Watcher::new(on_hosted_change)?,
         })
     }
 
@@ -486,8 +493,12 @@ impl Syncer {
         let (hosted_here, others): (Vec<_>, Vec<_>) =
             mods.iter().filter(|m| valid_name(&m.name)).partition(|m| is_hosted_here(m));
 
-        // Mods hosted here. The published zip stays in the cache, and is what
-        // peers get, until the folder's current content is published.
+        // Mods hosted here. Watch their folders, so changes get published. The
+        // published zip stays in the cache, and is what peers get, until then.
+        let hosted_names = hosted_here.iter().map(|m| m.name.clone()).collect();
+        if let Err(e) = self.watcher.watch(&mods_dir, hosted_names) {
+            summary.errors.push(format!("changes will not be published automatically: {e:#}"));
+        }
         for m in &hosted_here {
             // The folder is now the source; never treat it as a synced copy again.
             if state.mods.remove(&m.name).is_some() {

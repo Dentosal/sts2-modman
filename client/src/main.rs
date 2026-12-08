@@ -1,12 +1,13 @@
 //! System tray client: keeps mods in sync with the group, peer to peer.
 //!
-//! Nothing is fetched or published on a timer: the tray checks for updates
-//! when its icon is hovered or clicked, and "Sync now" applies them.
+//! Nothing runs on a timer. Mods hosted here are published when their files
+//! change; the tray checks for updates to other mods when its icon is hovered
+//! or clicked, and "Sync now" installs them.
 //!
 //! `modman-client --once` does a single sync and exits. `--headless` runs
-//! without the tray: it checks once, stays online to serve peers, prints each
-//! status, and takes commands on stdin, one per line: `check`, `sync`,
-//! `host NAME`, `unhost NAME`.
+//! without the tray: it stays online to serve peers, publishes hosted mods as
+//! they change, prints each status, and takes commands on stdin, one per
+//! line: `check`, `sync`, `host NAME`, `unhost NAME`.
 
 // No console window on Windows.
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -15,6 +16,7 @@ mod api;
 mod config;
 mod p2p;
 mod sync;
+mod watch;
 
 use std::{
     process::Command,
@@ -41,6 +43,8 @@ enum Request {
     /// See what a sync would do, without changing anything. Unless forced,
     /// skipped if the previous run was only a moment ago.
     Check { force: bool },
+    /// Publish hosted mods whose folder has changed.
+    Publish,
     /// Publish hosted mods and install updates.
     Sync,
     SetHost(String, bool),
@@ -78,8 +82,14 @@ fn edit_config() -> anyhow::Result<()> {
 }
 
 /// Run `first`, then whatever is requested, reporting each result to
-/// `report`. Returns when `requests` is closed.
-fn worker(requests: mpsc::Receiver<Request>, first: Mode, report: impl Fn(Outcome)) {
+/// `report`. Returns when `requests` is closed. Given `to_self`, the sending
+/// end of `requests`, it also publishes hosted mods as their files change.
+fn worker(
+    requests: mpsc::Receiver<Request>,
+    to_self: Option<mpsc::Sender<Request>>,
+    first: Mode,
+    report: impl Fn(Outcome),
+) {
     let mut syncer = None;
     let mut next = Some(first);
     let mut note = None;
@@ -88,7 +98,9 @@ fn worker(requests: mpsc::Receiver<Request>, first: Mode, report: impl Fn(Outcom
         if let Some(mode) = next.take() {
             // Starting fails only on local trouble (config dir, sockets); try again each time.
             if syncer.is_none() {
-                syncer = Syncer::start().map_err(|e| note = Some(format!("Error: {e:#}"))).ok();
+                let to_self = to_self.clone();
+                let on_hosted_change = move || drop(to_self.as_ref().map(|tx| tx.send(Request::Publish)));
+                syncer = Syncer::start(on_hosted_change).map_err(|e| note = Some(format!("Error: {e:#}"))).ok();
             }
             let mut outcome = syncer.as_mut().map(|s| s.run(mode)).unwrap_or_default();
             // A failed request is shown ahead of the regular status.
@@ -102,6 +114,7 @@ fn worker(requests: mpsc::Receiver<Request>, first: Mode, report: impl Fn(Outcom
             Ok(Request::Check { force }) => {
                 next = (force || last_run.elapsed() > CHECK_INTERVAL).then_some(Mode::Check);
             }
+            Ok(Request::Publish) => next = Some(Mode::Publish),
             Ok(Request::Sync) => next = Some(Mode::Full),
             Ok(Request::SetHost(name, host)) => {
                 if let Some(Err(e)) = syncer.as_mut().map(|s| s.set_host(&name, host)) {
@@ -172,12 +185,12 @@ fn main() {
         println!("  can host: {} | pending: {}", hostable.join(", "), outcome.pending);
     };
     if args.iter().any(|a| a == "--once") {
-        // With the sender gone the worker returns after its first run.
-        return worker(mpsc::channel().1, Mode::Full, print);
+        // With no sender left the worker returns after its first run.
+        return worker(mpsc::channel().1, None, Mode::Full, print);
     }
     if args.iter().any(|a| a == "--headless") {
         let (to_worker, requests) = mpsc::channel();
-        // Keeping one sender here keeps the client online after stdin closes.
+        // The worker's own sender keeps the client online after stdin closes.
         let commands = to_worker.clone();
         thread::spawn(move || {
             for line in std::io::stdin().lines().map_while(Result::ok) {
@@ -191,7 +204,7 @@ fn main() {
                 let _ = commands.send(request);
             }
         });
-        return worker(requests, Mode::Check, print);
+        return worker(requests, Some(to_worker), Mode::Publish, print);
     }
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
@@ -210,8 +223,9 @@ fn main() {
 
     let (to_worker, requests) = mpsc::channel();
     let proxy = event_loop.create_proxy();
+    let to_self = to_worker.clone();
     thread::spawn(move || {
-        worker(requests, Mode::Check, |outcome| {
+        worker(requests, Some(to_self), Mode::Publish, |outcome| {
             let _ = proxy.send_event(UserEvent::Synced(outcome));
         })
     });
