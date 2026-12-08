@@ -27,7 +27,7 @@ use std::{
     io::{Cursor, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicI64, Ordering},
     },
     thread,
@@ -221,11 +221,28 @@ pub struct Outcome {
 
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
+/// The key pair this client currently presents to the server and to peers.
+struct Key {
+    /// [`Config::account`] of the account it is used for.
+    account: String,
+    identity: Identity,
+    /// Saved as this account's, rather than the pair from before accounts
+    /// had their own, which is only being tried.
+    confirmed: bool,
+}
+
+impl Key {
+    fn public(&self) -> String {
+        hex::encode(&self.identity.public)
+    }
+}
+
 /// Registers this client with the server. Shared by the sync worker and the
 /// thread that keeps the client online.
 #[derive(Clone)]
 struct Announcer {
-    public_key: String,
+    /// The key pair in use, once the config has said which account to be.
+    key: Arc<Mutex<Option<Key>>>,
     port: u16,
     shared: Arc<Shared>,
     /// Id the server gave this client in the latest announcement, 0 before the first.
@@ -239,15 +256,67 @@ impl Announcer {
             let served = self.shared.served.lock().unwrap();
             served.iter().map(|(name, served)| (name.clone(), served.sha256.clone())).collect()
         };
-        let me = server.announce(&Announce {
-            public_key: &self.public_key,
-            name: &config.client_name(),
-            port: self.port,
-            local_ip: p2p::local_ip(),
-            have: have.iter().map(|(name, sha256)| (name.as_str(), sha256.as_str())).collect(),
-        })?;
+        let account = config.account();
+        let announce = |public_key: &str| {
+            server.announce(&Announce {
+                public_key,
+                name: &config.client_name(),
+                port: self.port,
+                local_ip: p2p::local_ip(),
+                have: have.iter().map(|(name, sha256)| (name.as_str(), sha256.as_str())).collect(),
+            })
+        };
+        let mut public_key = self.public_key(&account)?;
+        let me = match announce(&public_key)? {
+            Some(me) => me,
+            None => {
+                // The key is another user's: the config has changed accounts
+                // since it was registered. This account gets its own.
+                public_key = self.replace_key(&account, &public_key)?;
+                announce(&public_key)?.context("server: public key is registered to another user")?
+            }
+        };
+        self.confirm_key(&account, &public_key)?;
         self.client_id.store(me.id, Ordering::Relaxed);
         Ok(me)
+    }
+
+    /// The public key to announce as `account`, switching key pairs if the
+    /// config has changed accounts.
+    fn public_key(&self, account: &str) -> Result<String> {
+        let mut key = self.key.lock().unwrap();
+        if key.as_ref().is_none_or(|key| key.account != account) {
+            let (identity, confirmed) = Identity::load(account)?;
+            *key = Some(Key { account: account.to_string(), identity, confirmed });
+        }
+        Ok(key.as_ref().map(Key::public).unwrap_or_default())
+    }
+
+    /// Give `account` a new key pair in place of `taken`, which the server
+    /// refused, and return its public key. Both threads that announce may be
+    /// refused at once; the second one gets the first one's new key.
+    fn replace_key(&self, account: &str, taken: &str) -> Result<String> {
+        let mut key = self.key.lock().unwrap();
+        if key.as_ref().is_none_or(|key| key.account != account || key.public() == taken) {
+            let identity = Identity::create(account)?;
+            *key = Some(Key { account: account.to_string(), identity, confirmed: true });
+        }
+        Ok(key.as_ref().map(Key::public).unwrap_or_default())
+    }
+
+    /// The server accepted `public_key` for `account`: if that was the pair
+    /// from before accounts had their own, it is this account's from now on.
+    fn confirm_key(&self, account: &str, public_key: &str) -> Result<()> {
+        let mut key = self.key.lock().unwrap();
+        if let Some(key) = key.as_mut().filter(|key| !key.confirmed && key.account == account && key.public() == public_key) {
+            Identity::adopt(account)?;
+            key.confirmed = true;
+        }
+        Ok(())
+    }
+
+    fn private_key(&self) -> Option<Vec<u8>> {
+        self.key.lock().unwrap().as_ref().map(|key| key.identity.private.clone())
     }
 
     /// Keep this client listed as online, forever: hold a connection to the
@@ -408,7 +477,6 @@ fn hostable_mods(mods_dir: &Path, mods: &[RemoteMod], me: &Me) -> Result<Vec<Cho
 }
 
 pub struct Syncer {
-    identity: Identity,
     announcer: Announcer,
     shared: Arc<Shared>,
     /// Reports changes to the folders of mods hosted here.
@@ -416,32 +484,30 @@ pub struct Syncer {
 }
 
 impl Syncer {
-    /// Load this computer's identity, start accepting peers, and go online.
+    /// Start accepting peers, and go online.
     /// `on_hosted_change` is called, from another thread, when the folder of a
     /// mod hosted here has changed and should be published.
     pub fn start(on_hosted_change: impl Fn() + Send + 'static) -> Result<Syncer> {
-        let identity = Identity::load_or_create()?;
         // The port only matters once configured, but the listener must exist
         // before the first announcement advertises it.
         let preferred = Config::load().map(|c| c.listen_port()).unwrap_or(0);
         let (listener, port) = p2p::listen(preferred)?;
         let shared = Arc::new(Shared::default());
-        {
-            let (key, shared) = (identity.private.clone(), shared.clone());
-            thread::spawn(move || p2p::serve(listener, key, shared));
-        }
         let announcer = Announcer {
-            public_key: hex::encode(&identity.public),
+            key: Arc::default(),
             port,
             shared: shared.clone(),
             client_id: Arc::default(),
         };
         {
+            let (announcer, shared) = (announcer.clone(), shared.clone());
+            thread::spawn(move || p2p::serve(listener, move || announcer.private_key(), shared));
+        }
+        {
             let announcer = announcer.clone();
             thread::spawn(move || announcer.stay_online());
         }
         Ok(Syncer {
-            identity,
             announcer,
             shared,
             watcher: Watcher::new(on_hosted_change)?,
@@ -525,7 +591,8 @@ impl Syncer {
         for source in sources {
             let attempt = hex::decode(&source.public_key).context("bad peer key").and_then(|key| {
                 let addrs = p2p::candidate_addrs(source, me.public_ip);
-                p2p::fetch(&addrs, &self.identity.private, &key, &m.name, sha256, size)
+                let mine = self.announcer.private_key().context("no key pair yet")?;
+                p2p::fetch(&addrs, &mine, &key, &m.name, sha256, size)
             });
             match attempt {
                 Ok(zip) => return Ok(Some(zip)),

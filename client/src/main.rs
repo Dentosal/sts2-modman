@@ -224,7 +224,8 @@ fn main() {
     };
     if args.iter().any(|a| a == "--once") {
         // With no sender left the worker returns after its first run.
-        return worker(mpsc::channel().1, None, Mode::Full, print);
+        let (_, requests) = mpsc::channel();
+        return worker(requests, None, Mode::Full, print);
     }
     if args.iter().any(|a| a == "--headless") {
         let (to_worker, requests) = mpsc::channel();

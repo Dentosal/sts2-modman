@@ -259,12 +259,14 @@ pub fn listen(preferred_port: u16) -> Result<(TcpListener, u16)> {
     Ok((listener, port))
 }
 
-/// Serve mods to peers forever, one thread per connection.
-pub fn serve(listener: TcpListener, private_key: Vec<u8>, shared: Arc<Shared>) {
-    let private_key = Arc::new(private_key);
+/// Serve mods to peers forever, one thread per connection. `private_key` is
+/// asked for each connection, since the key changes with the account; while
+/// there is none, peers are turned away.
+pub fn serve(listener: TcpListener, private_key: impl Fn() -> Option<Vec<u8>>, shared: Arc<Shared>) {
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
-        let (private_key, shared) = (private_key.clone(), shared.clone());
+        let Some(private_key) = private_key() else { continue };
+        let shared = shared.clone();
         thread::spawn(move || {
             let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
             if let Err(e) = serve_one(stream, &private_key, &shared) {
@@ -313,7 +315,7 @@ mod tests {
         *shared.peers.lock().unwrap() = allowed.iter().map(|k| hex::encode(&k.public)).collect();
         let (listener, port) = listen(0).unwrap();
         let private = key.private.clone();
-        thread::spawn(move || serve(listener, private, shared));
+        thread::spawn(move || serve(listener, move || Some(private.clone()), shared));
         (SocketAddr::from((Ipv4Addr::LOCALHOST, port)), key, sha256)
     }
 

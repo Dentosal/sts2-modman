@@ -134,8 +134,14 @@ impl Server {
     }
 
     /// Register this client, or update its address and what it can serve.
-    pub fn announce(&self, announce: &Announce) -> Result<Me> {
-        Ok(self.put("/api/clients", announce)?.read_json()?)
+    /// `None` if the public key is registered to another user.
+    pub fn announce(&self, announce: &Announce) -> Result<Option<Me>> {
+        let req = self.agent.put(format!("{}/api/clients", self.base)).header("Authorization", &self.auth);
+        let result = req.send_json(announce);
+        if result.as_ref().is_ok_and(|res| res.status() == 409) {
+            return Ok(None);
+        }
+        Ok(Some(Self::check(result)?.read_json()?))
     }
 
     /// Show as online by keeping a connection to the server open. Blocks until

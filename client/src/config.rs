@@ -1,4 +1,4 @@
-//! Config file, per-computer key and well-known paths.
+//! Config file, per-account keys and well-known paths.
 
 use std::{
     fs,
@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 const CONFIG_TEMPLATE: &str = r#"# sts2-modman client configuration. Changes apply without a restart, except
 # for listen_port.
@@ -54,6 +55,13 @@ impl Config {
 
     pub fn server_url(&self) -> &str {
         self.server.trim_end_matches('/')
+    }
+
+    /// Names the account this config signs in to, without giving the token
+    /// away: it becomes a file name.
+    pub fn account(&self) -> String {
+        let digest = Sha256::digest(format!("{}\n{}", self.server_url(), self.token));
+        hex::encode(&digest[..8])
     }
 
     pub fn listen_port(&self) -> u16 {
@@ -158,8 +166,13 @@ fn default_mods_dir() -> Option<PathBuf> {
     }
 }
 
-/// This computer's long-term X25519 key pair. The public half is registered
-/// with the server; peers use it to authenticate and encrypt connections.
+/// A long-term X25519 key pair. The public half is registered with the
+/// server; peers use it to authenticate and encrypt connections.
+///
+/// The server ties a key to the user who registered it, so this computer
+/// keeps one pair per account, in `identities/`. Before that it had a single
+/// pair, in `identity.json`, which goes to whichever account it turns out to
+/// be registered to.
 #[derive(Serialize, Deserialize)]
 pub struct Identity {
     #[serde(with = "hex")]
@@ -169,20 +182,51 @@ pub struct Identity {
 }
 
 impl Identity {
-    pub fn load_or_create() -> Result<Identity> {
-        let dir = app_dir()?;
-        let path = dir.join("identity.json");
-        match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).context("corrupt identity.json"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let pair = crate::p2p::generate_keypair()?;
-                let identity = Identity { private: pair.private, public: pair.public };
-                fs::create_dir_all(&dir)?;
-                write_private(&path, &serde_json::to_vec_pretty(&identity)?)?;
-                Ok(identity)
-            }
-            Err(e) => Err(e).context("cannot read identity.json"),
+    fn path(account: &str) -> Result<PathBuf> {
+        Ok(app_dir()?.join("identities").join(format!("{account}.json")))
+    }
+
+    fn legacy_path() -> Result<PathBuf> {
+        Ok(app_dir()?.join("identity.json"))
+    }
+
+    fn read(path: &Path) -> Result<Option<Identity>> {
+        match fs::read(path) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).with_context(|| format!("corrupt {}", path.display()))?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
         }
+    }
+
+    /// The key pair to use for `account`, and whether it is known to be that
+    /// account's. If not, it is the single pair from before: try it, then
+    /// either [`adopt`](Self::adopt) it or [`create`](Self::create) another.
+    pub fn load(account: &str) -> Result<(Identity, bool)> {
+        if let Some(identity) = Self::read(&Self::path(account)?)? {
+            return Ok((identity, true));
+        }
+        match Self::read(&Self::legacy_path()?)? {
+            Some(identity) => Ok((identity, false)),
+            None => Ok((Self::create(account)?, true)),
+        }
+    }
+
+    /// Make a new key pair for `account`, replacing any it had.
+    pub fn create(account: &str) -> Result<Identity> {
+        let pair = crate::p2p::generate_keypair()?;
+        let identity = Identity { private: pair.private, public: pair.public };
+        let path = Self::path(account)?;
+        fs::create_dir_all(path.parent().context("no parent")?)?;
+        let _ = fs::remove_file(&path);
+        write_private(&path, &serde_json::to_vec_pretty(&identity)?)?;
+        Ok(identity)
+    }
+
+    /// The single key pair from before turned out to be `account`'s: file it as such.
+    pub fn adopt(account: &str) -> Result<()> {
+        let path = Self::path(account)?;
+        fs::create_dir_all(path.parent().context("no parent")?)?;
+        fs::rename(Self::legacy_path()?, path).context("cannot move identity.json")
     }
 }
 
