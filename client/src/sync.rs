@@ -9,6 +9,9 @@
 //! connection to the server keeps this client listed as online so peers can
 //! fetch from it.
 //!
+//! Each client chooses which mods it wants: only mods it is subscribed to are
+//! downloaded, and a downloaded mod it unsubscribes from is removed again.
+//!
 //! A mod lives in `<mods_dir>/<mod name>/`. For a mod this client hosts, that
 //! folder is the source of truth and is only ever read. For other mods, only
 //! folders this client installed itself (recorded in `state.json`) are replaced
@@ -67,6 +70,34 @@ struct State {
     /// Mods hosted here.
     #[serde(default)]
     hosted: BTreeMap<String, Packed>,
+    /// Mods this client wants to receive. Absent in state written before
+    /// subscriptions existed, when every mod was downloaded.
+    #[serde(default)]
+    subscribed: Option<BTreeSet<String>>,
+}
+
+impl State {
+    fn load() -> Result<(PathBuf, State)> {
+        let path = config::app_dir()?.join("state.json");
+        let mut state: State = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).context("corrupt state.json")?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
+            Err(e) => return Err(e).context("cannot read state.json"),
+        };
+        // Coming from a version without subscriptions, keep what is installed.
+        if state.subscribed.is_none() {
+            state.subscribed = Some(state.mods.keys().cloned().collect());
+        }
+        Ok((path, state))
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        fs::write(path, serde_json::to_vec_pretty(self)?).context("cannot write state.json")
+    }
+
+    fn is_subscribed(&self, name: &str) -> bool {
+        self.subscribed.as_ref().is_some_and(|s| s.contains(name))
+    }
 }
 
 /// How much a run is allowed to change.
@@ -90,6 +121,8 @@ struct Summary {
     unpublished: Vec<String>,
     /// Installed mods that were deleted from the server.
     obsolete: Vec<String>,
+    /// Installed mods this client has unsubscribed from, to be removed.
+    unwanted: Vec<String>,
     // What this run did.
     published: Vec<String>,
     updated: Vec<String>,
@@ -101,6 +134,8 @@ struct Summary {
     waiting: Vec<String>,
     /// Folders that exist locally but were not installed by this client.
     skipped_local: usize,
+    /// Mods on the server this client has not subscribed to.
+    not_subscribed: usize,
 }
 
 impl fmt::Display for Summary {
@@ -117,6 +152,9 @@ impl fmt::Display for Summary {
         }
         if !self.obsolete.is_empty() {
             parts.push(format!("deleted on server: {}", self.obsolete.join(", ")));
+        }
+        if !self.unwanted.is_empty() {
+            parts.push(format!("unsubscribed, to remove: {}", self.unwanted.join(", ")));
         }
         if !self.published.is_empty() {
             parts.push(format!("published {}", self.published.join(", ")));
@@ -139,6 +177,9 @@ impl fmt::Display for Summary {
         if self.skipped_local > 0 {
             parts.push(format!("{} local, left alone", self.skipped_local));
         }
+        if self.not_subscribed > 0 {
+            parts.push(format!("{} not subscribed", self.not_subscribed));
+        }
         if parts.is_empty() {
             parts.push("no mods on server".into());
         }
@@ -149,8 +190,15 @@ impl fmt::Display for Summary {
 impl Summary {
     /// Number of things a sync would still do.
     fn pending(&self) -> usize {
-        self.available.len() + self.unpublished.len() + self.obsolete.len()
+        self.available.len() + self.unpublished.len() + self.obsolete.len() + self.unwanted.len()
     }
+}
+
+/// A mod offered as a tickable entry in a menu.
+pub struct Choice {
+    pub name: String,
+    pub label: String,
+    pub ticked: bool,
 }
 
 /// Result of one run, for display.
@@ -158,10 +206,13 @@ impl Summary {
 pub struct Outcome {
     pub status: String,
     /// Number of things "Sync now" would do: updates to install, changes to
-    /// publish, deleted mods to remove.
+    /// publish, deleted or unsubscribed mods to remove.
     pub pending: usize,
-    /// Mods this computer could host, by name, and whether it currently does.
-    pub hostable: Vec<(String, bool)>,
+    /// Mods this computer could host, and whether it currently does.
+    pub hostable: Vec<Choice>,
+    /// Other people's mods (and this user's, hosted elsewhere), and whether
+    /// this client is subscribed to each.
+    pub subscribable: Vec<Choice>,
     /// The server offers a different build of this program.
     pub client_update: bool,
     /// An update was installed: the program should start itself again.
@@ -339,7 +390,7 @@ fn pack(dir: &Path, name: &str, files: Fingerprint, cache_dir: &Path) -> Result<
 /// them. That leaves out other people's mods synced to this computer. Mods
 /// already hosted here are always listed, so they can be unticked even if the
 /// folder has gone missing.
-fn hostable_mods(mods_dir: &Path, mods: &[RemoteMod], me: &Me) -> Result<Vec<(String, bool)>> {
+fn hostable_mods(mods_dir: &Path, mods: &[RemoteMod], me: &Me) -> Result<Vec<Choice>> {
     let mut hostable = BTreeMap::new();
     for entry in fs::read_dir(mods_dir)?.flatten() {
         let Ok(name) = entry.file_name().into_string() else { continue };
@@ -353,7 +404,7 @@ fn hostable_mods(mods_dir: &Path, mods: &[RemoteMod], me: &Me) -> Result<Vec<(St
     for m in mods.iter().filter(|m| m.host == Some(me.id)) {
         hostable.insert(m.name.clone(), true);
     }
-    Ok(hostable.into_iter().collect())
+    Ok(hostable.into_iter().map(|(name, ticked)| Choice { label: name.clone(), name, ticked }).collect())
 }
 
 pub struct Syncer {
@@ -411,6 +462,18 @@ impl Syncer {
         server.set_host(name, host.then_some(id))
     }
 
+    /// Choose whether this client receives a mod. Takes effect at the next sync.
+    pub fn set_subscribed(&self, name: &str, subscribed: bool) -> Result<()> {
+        let (path, mut state) = State::load()?;
+        let set = state.subscribed.get_or_insert_default();
+        if subscribed {
+            set.insert(name.to_string());
+        } else {
+            set.remove(name);
+        }
+        state.save(&path)
+    }
+
     /// Replace this program with the build the server hosts.
     pub fn update_client(&self) -> Result<()> {
         update::install(&Server::for_download(&Config::load()?))
@@ -421,7 +484,7 @@ impl Syncer {
         let config = Config::load();
         // Looked up on its own so that trouble with mods does not hide it, or the reverse.
         outcome.client_update = config.as_ref().is_ok_and(|c| update::available(&Server::new(c)).unwrap_or(false));
-        let result = config.and_then(|config| self.sync(&config, mode, &mut outcome.hostable));
+        let result = config.and_then(|config| self.sync(&config, mode, &mut outcome));
         match result {
             Ok(summary) => {
                 outcome.pending = summary.pending();
@@ -473,19 +536,12 @@ impl Syncer {
         last_error.map_or(Ok(None), Err)
     }
 
-    fn sync(&mut self, config: &Config, mode: Mode, hostable: &mut Vec<(String, bool)>) -> Result<Summary> {
+    fn sync(&mut self, config: &Config, mode: Mode, outcome: &mut Outcome) -> Result<Summary> {
         let mods_dir = config.mods_dir()?;
         let cache_dir = config::app_dir()?.join("cache");
         fs::create_dir_all(&cache_dir)?;
-        let state_path = config::app_dir()?.join("state.json");
-        let mut state: State = match fs::read(&state_path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).context("corrupt state.json")?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
-            Err(e) => return Err(e).context("cannot read state.json"),
-        };
-        let save = |state: &State| -> Result<()> {
-            fs::write(&state_path, serde_json::to_vec_pretty(state)?).context("cannot write state.json")
-        };
+        let (state_path, mut state) = State::load()?;
+        let save = |state: &State| state.save(&state_path);
 
         self.serve(&state, &cache_dir);
         let server = Server::new(config);
@@ -502,9 +558,17 @@ impl Syncer {
 
         let mut summary = Summary::default();
         let is_hosted_here = |m: &RemoteMod| m.host == Some(me.id);
-        *hostable = hostable_mods(&mods_dir, &mods, &me)?;
+        outcome.hostable = hostable_mods(&mods_dir, &mods, &me)?;
         let (hosted_here, others): (Vec<_>, Vec<_>) =
             mods.iter().filter(|m| valid_name(&m.name)).partition(|m| is_hosted_here(m));
+        outcome.subscribable = others
+            .iter()
+            .map(|m| Choice {
+                name: m.name.clone(),
+                label: format!("{} ({})", m.name, m.user),
+                ticked: state.is_subscribed(&m.name),
+            })
+            .collect();
 
         // Mods hosted here. Watch their folders, so changes get published. The
         // published zip stays in the cache, and is what peers get, until then.
@@ -568,6 +632,24 @@ impl Syncer {
             let exists = mods_dir.join(&m.name).exists();
             if installed.is_none() && exists {
                 summary.skipped_local += 1;
+                continue;
+            }
+            if !state.is_subscribed(&m.name) {
+                if installed.is_none() {
+                    summary.not_subscribed += 1;
+                } else if mode != Mode::Full {
+                    summary.unwanted.push(m.name.clone());
+                } else {
+                    // A copy from before unsubscribing: take it out again.
+                    match remove_dir_if_exists(&mods_dir.join(&m.name)) {
+                        Ok(()) => {
+                            state.mods.remove(&m.name);
+                            save(&state)?;
+                            summary.removed.push(m.name.clone());
+                        }
+                        Err(e) => summary.errors.push(format!("{}: {e:#}", m.name)),
+                    }
+                }
                 continue;
             }
             let (Some(sha256), Some(size)) = (&m.sha256, m.size) else {

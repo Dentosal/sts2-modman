@@ -1,13 +1,14 @@
 //! System tray client: keeps mods in sync with the group, peer to peer.
 //!
 //! Nothing runs on a timer. Mods hosted here are published when their files
-//! change; the tray checks for updates to other mods when its icon is hovered
-//! or clicked, and "Sync now" installs them.
+//! change; the tray checks for updates to the mods this client is subscribed
+//! to when its icon is hovered or clicked, and "Sync now" installs them.
 //!
 //! `modman-client --once` does a single sync and exits. `--headless` runs
 //! without the tray: it stays online to serve peers, publishes hosted mods as
 //! they change, prints each status, and takes commands on stdin, one per
-//! line: `check`, `sync`, `host NAME`, `unhost NAME`, `update`.
+//! line: `check`, `sync`, `host NAME`, `unhost NAME`, `subscribe NAME`,
+//! `unsubscribe NAME`, `update`.
 
 // No console window on Windows.
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -31,7 +32,7 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-use sync::{Mode, Outcome, Syncer};
+use sync::{Choice, Mode, Outcome, Syncer};
 
 /// Sent to the event loop.
 enum UserEvent {
@@ -49,6 +50,8 @@ enum Request {
     /// Publish hosted mods and install updates.
     Sync,
     SetHost(String, bool),
+    /// Start or stop receiving a mod.
+    Subscribe(String, bool),
     /// Replace this program with the build the server hosts, and restart.
     UpdateClient,
 }
@@ -128,6 +131,13 @@ fn worker(
                 // Publish the newly hosted mod, but leave installing updates to "Sync now".
                 next = Some(Mode::Publish);
             }
+            Ok(Request::Subscribe(name, subscribed)) => {
+                if let Some(Err(e)) = syncer.as_ref().map(|s| s.set_subscribed(&name, subscribed)) {
+                    note = Some(format!("Error: {e:#}"));
+                }
+                // Show what the choice leaves to do; "Sync now" does it.
+                next = Some(Mode::Check);
+            }
             Ok(Request::UpdateClient) => match syncer.as_ref().map(|s| s.update_client()) {
                 Some(Ok(())) => {
                     // Whoever shows our reports also knows how to shut down cleanly.
@@ -145,41 +155,42 @@ fn worker(
     }
 }
 
-/// The "Host mods from this computer" submenu: one tickable entry per folder
-/// in the game's mods directory that the user could publish.
-struct HostMenu {
+/// A submenu of tickable mods, such as the ones this computer could host.
+struct ModMenu {
     submenu: Submenu,
+    /// Shown, greyed out, when there is nothing to tick.
     placeholder: MenuItem,
     items: Vec<(String, CheckMenuItem)>,
 }
 
-impl HostMenu {
-    fn new() -> Self {
-        let submenu = Submenu::new("Host mods from this computer", true);
-        let placeholder = MenuItem::new("No mods of your own in the mods folder", false, None);
+impl ModMenu {
+    fn new(title: &str, placeholder: &str) -> Self {
+        let submenu = Submenu::new(title, true);
+        let placeholder = MenuItem::new(placeholder, false, None);
         let _ = submenu.append(&placeholder);
-        HostMenu { submenu, placeholder, items: Vec::new() }
+        ModMenu { submenu, placeholder, items: Vec::new() }
     }
 
-    fn update(&mut self, mods: &[(String, bool)]) {
-        let unchanged = self.items.iter().map(|(name, _)| name).eq(mods.iter().map(|(name, _)| name));
+    fn update(&mut self, choices: &[Choice]) {
+        let unchanged = self.items.len() == choices.len()
+            && self.items.iter().zip(choices).all(|((name, item), c)| *name == c.name && item.text() == c.label);
         if !unchanged {
             let _ = self.submenu.remove(&self.placeholder);
             for (_, item) in self.items.drain(..) {
                 let _ = self.submenu.remove(&item);
             }
-            for (name, hosted) in mods {
-                let item = CheckMenuItem::new(name, true, *hosted, None);
+            for choice in choices {
+                let item = CheckMenuItem::new(&choice.label, true, choice.ticked, None);
                 let _ = self.submenu.append(&item);
-                self.items.push((name.clone(), item));
+                self.items.push((choice.name.clone(), item));
             }
-            if mods.is_empty() {
+            if choices.is_empty() {
                 let _ = self.submenu.append(&self.placeholder);
             }
         }
-        // Always re-apply: a click toggles the tick before the server has agreed.
-        for ((_, item), (_, hosted)) in self.items.iter().zip(mods) {
-            item.set_checked(*hosted);
+        // Always re-apply: a click toggles the tick before it has taken effect.
+        for ((_, item), choice) in self.items.iter().zip(choices) {
+            item.set_checked(choice.ticked);
         }
     }
 
@@ -194,14 +205,15 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let print = |outcome: Outcome| {
         println!("{}", outcome.status);
-        let hostable: Vec<String> = outcome
-            .hostable
-            .iter()
-            .map(|(name, hosted)| format!("{name}{}", if *hosted { " (hosting)" } else { "" }))
-            .collect();
+        let list = |choices: &[Choice]| -> String {
+            let names: Vec<String> =
+                choices.iter().map(|c| format!("{}{}", if c.ticked { "+" } else { "-" }, c.name)).collect();
+            names.join(" ")
+        };
         println!(
-            "  can host: {} | pending: {} | client update: {}",
-            hostable.join(", "),
+            "  hosting: [{}] | subscribed: [{}] | pending: {} | client update: {}",
+            list(&outcome.hostable),
+            list(&outcome.subscribable),
             outcome.pending,
             outcome.client_update
         );
@@ -224,6 +236,8 @@ fn main() {
                     ["sync"] => Request::Sync,
                     ["host", name] => Request::SetHost(name.to_string(), true),
                     ["unhost", name] => Request::SetHost(name.to_string(), false),
+                    ["subscribe", name] => Request::Subscribe(name.to_string(), true),
+                    ["unsubscribe", name] => Request::Subscribe(name.to_string(), false),
                     ["update"] => Request::UpdateClient,
                     _ => continue,
                 };
@@ -270,7 +284,8 @@ fn main() {
 
     let status_item = MenuItem::new("Starting…", false, None);
     let sync_item = MenuItem::new("Sync now", true, None);
-    let mut host_menu = HostMenu::new();
+    let mut subscribe_menu = ModMenu::new("Subscribed mods", "No mods from others on the server");
+    let mut host_menu = ModMenu::new("Host mods from this computer", "No mods of your own in the mods folder");
     let web_item = MenuItem::new("Open web UI", true, None);
     let mods_item = MenuItem::new("Open mods folder", true, None);
     let update_item = MenuItem::new(NO_CLIENT_UPDATE, false, None);
@@ -281,6 +296,7 @@ fn main() {
         &status_item,
         &PredefinedMenuItem::separator(),
         &sync_item,
+        &subscribe_menu.submenu,
         &host_menu.submenu,
         &PredefinedMenuItem::separator(),
         &web_item,
@@ -319,6 +335,7 @@ fn main() {
                     0 => "Sync now".to_string(),
                     n => format!("Sync now ({n} pending)"),
                 });
+                subscribe_menu.update(&outcome.subscribable);
                 host_menu.update(&outcome.hostable);
                 update_item.set_enabled(outcome.client_update);
                 update_item.set_text(if outcome.client_update { "Install client update" } else { NO_CLIENT_UPDATE });
@@ -331,6 +348,9 @@ fn main() {
             Event::UserEvent(UserEvent::Menu(event)) => {
                 let result = if event.id == *sync_item.id() {
                     let _ = to_worker.send(Request::Sync);
+                    Ok(())
+                } else if let Some((name, subscribed)) = subscribe_menu.clicked(&event) {
+                    let _ = to_worker.send(Request::Subscribe(name, subscribed));
                     Ok(())
                 } else if let Some((name, host)) = host_menu.clicked(&event) {
                     let _ = to_worker.send(Request::SetHost(name, host));
