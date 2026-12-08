@@ -34,25 +34,12 @@
   <p id="tokenview" hidden>API token: <code id="tokentext"></code></p>
 
   <h2>Mods</h2>
-  <p class="muted">
-    Mod files are not stored here. They travel directly between clients: the computer
-    that hosts a mod defines its current version, and any online computer that already
-    has that version can pass it on. To publish a mod, tick it under
-    “Host mods from this computer” in the tray menu of the computer whose mods folder
-    holds it. That registers the name too; the form below only reserves a name ahead
-    of time.
-  </p>
+  <p class="muted">Publish a mod from the client's system tray menu, under “Host mods from this computer”.</p>
   <table>
     <thead><tr><th>Mod</th><th>Owner</th><th>Version</th><th>Size</th><th>Updated</th><th>SHA-256</th><th>Hosted by</th><th>Available from</th><th></th></tr></thead>
     <tbody id="mods"></tbody>
   </table>
   <p id="nomods" class="muted" hidden>No mods registered yet.</p>
-  <form id="register">
-    <p>
-      <label>Reserve a mod name <input id="modname" pattern="[A-Za-z0-9_-]{1,64}" placeholder="Folder name in mods/" required></label>
-      <button>Reserve</button>
-    </p>
-  </form>
 
   <h2>Clients</h2>
   <table>
@@ -112,7 +99,16 @@ function fmtSize(n) {
   return n.toFixed(1) + " GiB";
 }
 
-const fmtTime = t => new Date(t * 1000).toLocaleString();
+// Local time as "yyyy-mm-dd hh:mm:ss (GMT+2)".
+function fmtTime(t) {
+  const d = new Date(t * 1000);
+  const pad = n => String(n).padStart(2, "0");
+  const offset = -d.getTimezoneOffset();
+  const minutes = Math.abs(offset) % 60;
+  const zone = `GMT${offset < 0 ? "-" : "+"}${Math.floor(Math.abs(offset) / 60)}${minutes ? ":" + pad(minutes) : ""}`;
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} `
+    + `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())} (${zone})`;
+}
 const hostPort = (ip, port) => (ip.includes(":") ? `[${ip}]` : ip) + ":" + port;
 
 function el(tag, text, className) {
@@ -273,14 +269,6 @@ $("login").onsubmit = e => {
   localStorage.setItem("token", $("token").value.trim());
   $("token").value = "";
   show();
-};
-$("register").onsubmit = e => {
-  e.preventDefault();
-  guard(async () => {
-    await api(`/api/mods/${$("modname").value}`, "PUT");
-    $("modname").value = "";
-    await render();
-  })();
 };
 $("logout").onclick = () => { localStorage.removeItem("token"); show(); };
 $("reveal").onclick = () => setReveal($("tokenview").hidden);
