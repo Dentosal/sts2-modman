@@ -41,6 +41,9 @@
 
   code { font: .85em ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--soft); padding: .1em .35em; border-radius: 4px; }
   .muted { color: var(--muted); }
+  footer { margin-top: 3rem; padding-top: .75rem; border-top: 1px solid var(--line); font-size: .85rem; }
+  footer a { color: inherit; text-underline-offset: .15em; }
+  footer a:hover { color: var(--accent); }
   .online::before, .offline::before { content: "● "; font-size: .8em; }
   .online::before { color: #3a3; }
   .offline::before { color: var(--muted); opacity: .6; }
@@ -90,6 +93,8 @@
     before starting it. Then press “Copy client config” above and choose “Apply config
     from clipboard” in the tray menu.
   </p>
+
+  <footer class="muted"><a href="https://github.com/Dentosal/sts2-modman">Source code on GitHub</a></footer>
 </div>
 
 <script>
