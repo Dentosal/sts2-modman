@@ -1,6 +1,6 @@
 //! HTTP client for the coordination server.
 
-use std::{collections::BTreeMap, net::IpAddr, time::Duration};
+use std::{collections::BTreeMap, io::Read, net::IpAddr, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::config::Config;
 
 #[derive(Serialize)]
-pub struct Heartbeat<'a> {
+pub struct Announce<'a> {
     pub public_key: &'a str,
     pub name: &'a str,
     pub port: u16,
@@ -17,7 +17,7 @@ pub struct Heartbeat<'a> {
     pub have: BTreeMap<&'a str, &'a str>,
 }
 
-/// What the server tells a client about itself in reply to a heartbeat.
+/// What the server tells a client about itself in reply to an announcement.
 #[derive(Deserialize)]
 pub struct Me {
     pub id: i64,
@@ -61,10 +61,24 @@ pub struct Server {
 }
 
 impl Server {
+    /// For ordinary, short requests.
     pub fn new(config: &Config) -> Self {
+        Self::with_timeouts(config, Some(Duration::from_secs(30)))
+    }
+
+    /// For [`Server::hold_presence`], which stays open indefinitely. The
+    /// server sends a keep-alive every 15 seconds, so a link that stays silent
+    /// for much longer than that is dead.
+    pub fn for_presence(config: &Config) -> Self {
+        Self::with_timeouts(config, None)
+    }
+
+    fn with_timeouts(config: &Config, total: Option<Duration>) -> Self {
         use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
         let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(30)))
+            .timeout_global(total)
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_per_read(Some(Duration::from_secs(45)))
             // Handle error statuses ourselves so the server's message can be shown.
             .http_status_as_error(false)
             .tls_config(
@@ -105,8 +119,27 @@ impl Server {
         Self::check(req.send_json(body))
     }
 
-    pub fn heartbeat(&self, hb: &Heartbeat) -> Result<Me> {
-        Ok(self.put("/api/clients", hb)?.read_json()?)
+    /// Register this client, or update its address and what it can serve.
+    pub fn announce(&self, announce: &Announce) -> Result<Me> {
+        Ok(self.put("/api/clients", announce)?.read_json()?)
+    }
+
+    /// Show as online by keeping a connection to the server open. Blocks until
+    /// the connection ends, or `keep_going` (asked at every keep-alive, so
+    /// about four times a minute) says to stop.
+    pub fn hold_presence(&self, client_id: i64, keep_going: impl Fn() -> bool) -> Result<()> {
+        let req = self
+            .agent
+            .get(format!("{}/api/clients/{client_id}/presence", self.base))
+            .header("Authorization", &self.auth);
+        let mut stream = Self::check(req.call())?.into_reader();
+        let mut buf = [0u8; 256];
+        while keep_going() {
+            if stream.read(&mut buf).context("connection to the server was lost")? == 0 {
+                bail!("the server closed the connection");
+            }
+        }
+        Ok(())
     }
 
     pub fn mods(&self) -> Result<Vec<RemoteMod>> {

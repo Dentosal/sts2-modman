@@ -3,14 +3,13 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-const CONFIG_TEMPLATE: &str = r#"# sts2-modman client configuration. Re-read on every sync, no restart needed
-# (except listen_port).
+const CONFIG_TEMPLATE: &str = r#"# sts2-modman client configuration. Changes apply without a restart, except
+# for listen_port.
 
 # Base URL of the mod server, and your API token. The easy way to set both:
 # press "Copy client config" in the web UI, then choose "Apply config from
@@ -28,9 +27,6 @@ token = ""
 
 # Name shown for this computer in the web UI. Defaults to the hostname.
 # name = "desktop"
-
-# How often to contact the server.
-# poll_seconds = 60
 "#;
 
 const DEFAULT_LISTEN_PORT: u16 = 47822;
@@ -43,7 +39,6 @@ pub struct Config {
     mods_dir: Option<PathBuf>,
     listen_port: Option<u16>,
     name: Option<String>,
-    poll_seconds: Option<u64>,
 }
 
 impl Config {
@@ -86,11 +81,6 @@ impl Config {
         let name = self.name.clone().or_else(hostname).unwrap_or_else(|| "unnamed".into());
         name.chars().filter(|c| !c.is_control()).take(64).collect()
     }
-}
-
-/// How long to wait between syncs; works without a valid config too.
-pub fn poll_interval(config: Option<&Config>) -> Duration {
-    Duration::from_secs(config.and_then(|c| c.poll_seconds).unwrap_or(60).max(5))
 }
 
 fn hostname() -> Option<String> {

@@ -1,8 +1,12 @@
 //! System tray client: keeps mods in sync with the group, peer to peer.
 //!
-//! `modman-client --headless` runs the same loop without the tray and prints
-//! each status line; `--once` does a single sync and exits. With `--headless`,
-//! `--host NAME` and `--unhost NAME` do what ticking a mod in the tray does.
+//! Nothing is fetched or published on a timer: the tray checks for updates
+//! when its icon is hovered or clicked, and "Sync now" applies them.
+//!
+//! `modman-client --once` does a single sync and exits. `--headless` runs
+//! without the tray: it checks once, stays online to serve peers, prints each
+//! status, and takes commands on stdin, one per line: `check`, `sync`,
+//! `host NAME`, `unhost NAME`.
 
 // No console window on Windows.
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -16,15 +20,15 @@ use std::{
     process::Command,
     sync::{Arc, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
-use tray_icon::{Icon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-use sync::{Outcome, Syncer};
+use sync::{Mode, Outcome, Syncer};
 
 /// Sent to the event loop.
 enum UserEvent {
@@ -34,9 +38,17 @@ enum UserEvent {
 
 /// Sent to the sync worker.
 enum Request {
-    SyncNow,
+    /// See what a sync would do, without changing anything. Unless forced,
+    /// skipped if the previous run was only a moment ago.
+    Check { force: bool },
+    /// Publish hosted mods and install updates.
+    Sync,
     SetHost(String, bool),
 }
+
+/// Checks requested sooner than this after the previous run are skipped:
+/// hovering and then clicking the tray icon asks twice.
+const CHECK_INTERVAL: Duration = Duration::from_secs(3);
 
 /// A plain orange spire (triangle), drawn in code to avoid shipping an image.
 fn icon() -> Icon {
@@ -65,37 +77,40 @@ fn edit_config() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Sync at startup, then on every poll interval or request, reporting each
-/// result to `report`. Returns when `requests` is closed, or after one sync if
-/// there is no request channel at all.
-fn sync_loop(requests: Option<mpsc::Receiver<Request>>, report: impl Fn(Outcome)) {
+/// Run `first`, then whatever is requested, reporting each result to
+/// `report`. Returns when `requests` is closed.
+fn worker(requests: mpsc::Receiver<Request>, first: Mode, report: impl Fn(Outcome)) {
     let mut syncer = None;
+    let mut next = Some(first);
     let mut note = None;
+    let mut last_run = Instant::now();
     loop {
-        // Starting fails only on local trouble (config dir, sockets); keep trying.
-        if syncer.is_none() {
-            syncer = Syncer::start().map_err(|e| note = Some(format!("Error: {e:#}"))).ok();
+        if let Some(mode) = next.take() {
+            // Starting fails only on local trouble (config dir, sockets); try again each time.
+            if syncer.is_none() {
+                syncer = Syncer::start().map_err(|e| note = Some(format!("Error: {e:#}"))).ok();
+            }
+            let mut outcome = syncer.as_mut().map(|s| s.run(mode)).unwrap_or_default();
+            // A failed request is shown ahead of the regular status.
+            if let Some(note) = note.take() {
+                outcome.status = [note, outcome.status].join(" · ").trim_end_matches(" · ").to_string();
+            }
+            report(outcome);
+            last_run = Instant::now();
         }
-        let mut outcome = match &mut syncer {
-            Some(syncer) => syncer.run(),
-            None => Outcome { status: String::new(), poll: Duration::from_secs(60), hostable: Vec::new() },
-        };
-        // A failed request is shown ahead of the regular status.
-        if let Some(note) = note.take() {
-            outcome.status = [note, outcome.status].join(" · ").trim_end_matches(" · ").to_string();
-        }
-        let poll = outcome.poll;
-        report(outcome);
-
-        let Some(requests) = &requests else { return };
-        match requests.recv_timeout(poll) {
+        match requests.recv() {
+            Ok(Request::Check { force }) => {
+                next = (force || last_run.elapsed() > CHECK_INTERVAL).then_some(Mode::Check);
+            }
+            Ok(Request::Sync) => next = Some(Mode::Full),
             Ok(Request::SetHost(name, host)) => {
                 if let Some(Err(e)) = syncer.as_mut().map(|s| s.set_host(&name, host)) {
                     note = Some(format!("Error: {e:#}"));
                 }
+                // Publish the newly hosted mod, but leave installing updates to "Sync now".
+                next = Some(Mode::Publish);
             }
-            Ok(Request::SyncNow) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(mpsc::RecvError) => return,
         }
     }
 }
@@ -154,22 +169,29 @@ fn main() {
             .iter()
             .map(|(name, hosted)| format!("{name}{}", if *hosted { " (hosting)" } else { "" }))
             .collect();
-        println!("  can host: {}", hostable.join(", "));
+        println!("  can host: {} | pending: {}", hostable.join(", "), outcome.pending);
     };
     if args.iter().any(|a| a == "--once") {
-        return sync_loop(None, print);
+        // With the sender gone the worker returns after its first run.
+        return worker(mpsc::channel().1, Mode::Full, print);
     }
     if args.iter().any(|a| a == "--headless") {
-        // Holding the sender keeps the loop running until the process is killed.
         let (to_worker, requests) = mpsc::channel();
-        for pair in args.windows(2) {
-            match pair[0].as_str() {
-                "--host" => drop(to_worker.send(Request::SetHost(pair[1].clone(), true))),
-                "--unhost" => drop(to_worker.send(Request::SetHost(pair[1].clone(), false))),
-                _ => {}
+        // Keeping one sender here keeps the client online after stdin closes.
+        let commands = to_worker.clone();
+        thread::spawn(move || {
+            for line in std::io::stdin().lines().map_while(Result::ok) {
+                let request = match line.split_whitespace().collect::<Vec<_>>()[..] {
+                    ["check"] => Request::Check { force: true },
+                    ["sync"] => Request::Sync,
+                    ["host", name] => Request::SetHost(name.to_string(), true),
+                    ["unhost", name] => Request::SetHost(name.to_string(), false),
+                    _ => continue,
+                };
+                let _ = commands.send(request);
             }
-        }
-        return sync_loop(Some(requests), print);
+        });
+        return worker(requests, Mode::Check, print);
     }
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
@@ -189,10 +211,22 @@ fn main() {
     let (to_worker, requests) = mpsc::channel();
     let proxy = event_loop.create_proxy();
     thread::spawn(move || {
-        sync_loop(Some(requests), |outcome| {
+        worker(requests, Mode::Check, |outcome| {
             let _ = proxy.send_event(UserEvent::Synced(outcome));
         })
     });
+
+    // Look for updates as the user reaches for the menu. Hovering comes first,
+    // which gives the check a head start on the menu opening.
+    let on_tray = to_worker.clone();
+    TrayIconEvent::set_event_handler(Some(move |event| {
+        if matches!(
+            event,
+            TrayIconEvent::Enter { .. } | TrayIconEvent::Click { button_state: MouseButtonState::Down, .. }
+        ) {
+            let _ = on_tray.send(Request::Check { force: false });
+        }
+    }));
 
     let status_item = MenuItem::new("Starting…", false, None);
     let sync_item = MenuItem::new("Sync now", true, None);
@@ -239,11 +273,15 @@ fn main() {
                     let _ = tray.set_tooltip(Some(format!("sts2-modman: {}", outcome.status)));
                 }
                 status_item.set_text(&outcome.status);
+                sync_item.set_text(match outcome.pending {
+                    0 => "Sync now".to_string(),
+                    n => format!("Sync now ({n} pending)"),
+                });
                 host_menu.update(&outcome.hostable);
             }
             Event::UserEvent(UserEvent::Menu(event)) => {
                 let result = if event.id == *sync_item.id() {
-                    let _ = to_worker.send(Request::SyncNow);
+                    let _ = to_worker.send(Request::Sync);
                     Ok(())
                 } else if let Some((name, host)) = host_menu.clicked(&event) {
                     let _ = to_worker.send(Request::SetHost(name, host));
@@ -253,8 +291,8 @@ fn main() {
                 } else if event.id == *mods_item.id() {
                     sync::mods_dir().and_then(|dir| Ok(open::that(dir)?))
                 } else if event.id == *paste_item.id() {
-                    // Sync straight away so the status line shows whether it worked.
-                    config::apply_clipboard().map(|()| drop(to_worker.send(Request::SyncNow)))
+                    // Check straight away so the status line shows whether it worked.
+                    config::apply_clipboard().map(|()| drop(to_worker.send(Request::Check { force: true })))
                 } else if event.id == *config_item.id() {
                     edit_config()
                 } else {

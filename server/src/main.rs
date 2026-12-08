@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
+    convert::Infallible,
     net::{IpAddr, SocketAddr},
+    pin::Pin,
+    task::{Context, Poll},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -23,8 +26,6 @@ use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 
-/// A client counts as online if it sent a heartbeat this recently.
-const ONLINE_SECS: i64 = 180;
 const INVITE_TTL_SECS: i64 = 7 * 24 * 3600;
 
 #[derive(Parser)]
@@ -65,15 +66,24 @@ struct AppState {
     changes: broadcast::Sender<()>,
     /// What the web UI displayed as of the last signal; see [`visible_state`].
     shown: Arc<Mutex<String>>,
+    /// Number of open presence connections per client id. A client is online
+    /// exactly while it holds at least one.
+    online: Arc<Mutex<HashMap<i64, usize>>>,
 }
 
 impl AppState {
+    /// Ids of online clients as a JSON array, for use with SQLite's `json_each`.
+    fn online_ids(&self) -> String {
+        let ids: Vec<i64> = self.online.lock().unwrap().keys().copied().collect();
+        serde_json::to_string(&ids).unwrap_or_default()
+    }
+
     /// Signal open web pages if anything they display has changed. Comparing
-    /// snapshots, rather than signalling from each handler, also catches
-    /// changes nobody requested, like a client timing out to offline, and
-    /// stays quiet for heartbeats that change nothing visible.
+    /// snapshots, rather than signalling from each handler, stays quiet for
+    /// requests that change nothing visible, like a repeated announcement.
     fn notify_if_changed(&self) {
-        let Ok(now) = visible_state(&self.db.lock().unwrap()) else { return };
+        let online = self.online_ids();
+        let Ok(now) = visible_state(&self.db.lock().unwrap(), &online) else { return };
         let mut shown = self.shown.lock().unwrap();
         if *shown != now {
             *shown = now;
@@ -83,11 +93,11 @@ impl AppState {
 }
 
 /// Everything the web UI displays, as one comparable string.
-fn visible_state(conn: &Connection) -> rusqlite::Result<String> {
-    let mods = query_mods(conn)?;
-    let mut clients = query_clients(conn)?;
+fn visible_state(conn: &Connection, online: &str) -> rusqlite::Result<String> {
+    let mods = query_mods(conn, online)?;
+    let mut clients = query_clients(conn, online)?;
     for client in clients.iter_mut().filter(|c| c.online) {
-        // Shown only for offline clients, and it moves on every heartbeat.
+        // Shown only for offline clients, and it moves on every announcement.
         client.last_seen = 0;
     }
     Ok(serde_json::to_string(&(mods, clients)).unwrap_or_default())
@@ -102,11 +112,75 @@ async fn notify_after_writes(State(state): State<AppState>, request: Request, ne
     response
 }
 
+/// Marks a client online for as long as it is alive.
+struct OnlineGuard {
+    state: AppState,
+    client_id: i64,
+}
+
+impl OnlineGuard {
+    fn new(state: AppState, client_id: i64) -> Self {
+        *state.online.lock().unwrap().entry(client_id).or_default() += 1;
+        state.notify_if_changed();
+        OnlineGuard { state, client_id }
+    }
+}
+
+impl Drop for OnlineGuard {
+    fn drop(&mut self) {
+        {
+            let mut online = self.state.online.lock().unwrap();
+            if let Some(count) = online.get_mut(&self.client_id) {
+                *count -= 1;
+                if *count == 0 {
+                    online.remove(&self.client_id);
+                }
+            }
+        }
+        let _ = self.state.db.lock().unwrap().execute(
+            "UPDATE clients SET last_seen = unixepoch() WHERE id = ?1",
+            [self.client_id],
+        );
+        self.state.notify_if_changed();
+    }
+}
+
+/// An event stream that never yields; it exists to be held open. Dropping it,
+/// which happens when the connection closes, takes the client offline.
+struct PresenceStream(#[allow(dead_code)] OnlineGuard);
+
+impl tokio_stream::Stream for PresenceStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Poll::Pending
+    }
+}
+
+/// A running client keeps this request open to show as online. Only
+/// keep-alive comments are sent, which also let both ends notice a dead link.
+async fn presence(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> AppResult<impl IntoResponse> {
+    let owned: bool = state.db.lock().unwrap().query_row(
+        "SELECT EXISTS (SELECT 1 FROM clients WHERE id = ?1 AND user_id = ?2)",
+        params![id, user.id],
+        |r| r.get(0),
+    )?;
+    if !owned {
+        return err(StatusCode::NOT_FOUND, "no such client of yours");
+    }
+    let stream = PresenceStream(OnlineGuard::new(state, id));
+    Ok(([("x-accel-buffering", "no")], Sse::new(stream).keep_alive(KeepAlive::default())))
+}
+
 /// Server-sent events: one `change` event whenever the page should reload its data.
 async fn events(_: AuthUser, State(state): State<AppState>) -> impl IntoResponse {
     // A subscriber that fell behind gets an error item; that too means "reload".
     let stream = BroadcastStream::new(state.changes.subscribe())
-        .map(|_| Ok::<_, std::convert::Infallible>(Event::default().event("change").data("")));
+        .map(|_| Ok::<_, Infallible>(Event::default().event("change").data("")));
     // The header stops nginx from buffering the stream.
     ([("x-accel-buffering", "no")], Sse::new(stream).keep_alive(KeepAlive::default()))
 }
@@ -325,7 +399,7 @@ The server only keeps a hash of it, so it cannot be recovered if you lose it.</p
 // ---- clients ----
 
 #[derive(Deserialize)]
-struct Heartbeat {
+struct Announce {
     public_key: String,
     name: String,
     port: u16,
@@ -335,14 +409,15 @@ struct Heartbeat {
     have: HashMap<String, String>,
 }
 
-/// Called periodically by each running client: registers it on first contact
-/// and keeps its address and online status current.
-async fn heartbeat(
+/// Called by a client when it starts and whenever its details change:
+/// registers it on first contact and records its address and what it can
+/// serve. Being online is separate; see [`presence`].
+async fn announce(
     user: AuthUser,
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(hb): Json<Heartbeat>,
+    Json(hb): Json<Announce>,
 ) -> AppResult<Json<serde_json::Value>> {
     if !valid_hex32(&hb.public_key) {
         return err(StatusCode::BAD_REQUEST, "public_key must be 64 lowercase hex chars");
@@ -415,18 +490,20 @@ struct ClientInfo {
     online: bool,
 }
 
-async fn list_clients(_: AuthUser, State(db): State<Db>) -> AppResult<Json<Vec<ClientInfo>>> {
-    Ok(Json(query_clients(&db.lock().unwrap())?))
+async fn list_clients(_: AuthUser, State(state): State<AppState>) -> AppResult<Json<Vec<ClientInfo>>> {
+    let online = state.online_ids();
+    Ok(Json(query_clients(&state.db.lock().unwrap(), &online)?))
 }
 
-fn query_clients(conn: &Connection) -> rusqlite::Result<Vec<ClientInfo>> {
+/// `online` is a JSON array of client ids.
+fn query_clients(conn: &Connection, online: &str) -> rusqlite::Result<Vec<ClientInfo>> {
     let mut stmt = conn.prepare(
         "SELECT c.id, u.username, c.name, c.public_key, c.public_ip, c.local_ip, c.port,
-                c.last_seen, c.last_seen > unixepoch() - ?1
+                c.last_seen, c.id IN (SELECT value FROM json_each(?1))
          FROM clients c JOIN users u ON u.id = c.user_id
          ORDER BY u.username, c.name, c.id",
     )?;
-    stmt.query_map([ONLINE_SECS], |r| {
+    stmt.query_map([online], |r| {
             Ok(ClientInfo {
                 id: r.get(0)?,
                 user: r.get(1)?,
@@ -475,21 +552,23 @@ struct ModInfo {
     updated_at: i64,
 }
 
-async fn list_mods(_: AuthUser, State(db): State<Db>) -> AppResult<Json<Vec<ModInfo>>> {
-    Ok(Json(query_mods(&db.lock().unwrap())?))
+async fn list_mods(_: AuthUser, State(state): State<AppState>) -> AppResult<Json<Vec<ModInfo>>> {
+    let online = state.online_ids();
+    Ok(Json(query_mods(&state.db.lock().unwrap(), &online)?))
 }
 
-fn query_mods(conn: &Connection) -> rusqlite::Result<Vec<ModInfo>> {
+/// `online` is a JSON array of client ids.
+fn query_mods(conn: &Connection, online: &str) -> rusqlite::Result<Vec<ModInfo>> {
     let mut stmt = conn.prepare(
         "SELECT m.name, u.username, m.host_client_id, m.version, m.sha256, m.size, m.updated_at,
-                (SELECT json_group_array(c.id)
-                 FROM copies cp JOIN clients c ON c.id = cp.client_id
+                (SELECT json_group_array(cp.client_id)
+                 FROM copies cp
                  WHERE cp.mod_id = m.id AND cp.sha256 = m.sha256
-                   AND c.last_seen > unixepoch() - ?1)
+                   AND cp.client_id IN (SELECT value FROM json_each(?1)))
          FROM mods m JOIN users u ON u.id = m.user_id
          ORDER BY m.name",
     )?;
-    stmt.query_map([ONLINE_SECS], |r| {
+    stmt.query_map([online], |r| {
             let sources: String = r.get(7)?;
             Ok(ModInfo {
                 name: r.get(0)?,
@@ -603,7 +682,7 @@ async fn publish_version(
     if updated == 0 {
         return err(StatusCode::CONFLICT, "that client is not the host of this mod");
     }
-    // The host holds what it just published; don't wait for its next heartbeat.
+    // The host holds what it just published; don't wait for its next announcement.
     tx.execute(
         "INSERT OR REPLACE INTO copies (client_id, mod_id, sha256)
          SELECT ?1, id, ?2 FROM mods WHERE name = ?3",
@@ -633,27 +712,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Cmd::Serve { listen, trust_proxy } => {
             let state = AppState {
-                shown: Arc::new(Mutex::new(visible_state(&conn)?)),
+                shown: Arc::new(Mutex::new(visible_state(&conn, "[]")?)),
                 db: Arc::new(Mutex::new(conn)),
                 trust_proxy,
                 changes: broadcast::channel(16).0,
+                online: Arc::default(),
             };
-            // Clients go offline by not reporting in, which no request announces.
-            let ticker = state.clone();
-            tokio::spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
-                loop {
-                    interval.tick().await;
-                    ticker.notify_if_changed();
-                }
-            });
             let app = Router::new()
                 .route("/", get(async || Html(include_str!("index.html"))))
                 .route("/signup/{invite}", get(signup_form).post(signup))
                 .route("/api/me", get(me))
                 .route("/api/events", get(events))
-                .route("/api/clients", get(list_clients).put(heartbeat))
+                .route("/api/clients", get(list_clients).put(announce))
                 .route("/api/clients/{id}", delete(delete_client))
+                .route("/api/clients/{id}/presence", get(presence))
                 .route("/api/mods", get(list_mods))
                 .route("/api/mods/{name}", put(register_mod).delete(delete_mod))
                 .route("/api/mods/{name}/host", put(set_host))
