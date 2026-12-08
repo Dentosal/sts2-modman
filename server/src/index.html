@@ -3,19 +3,52 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>sts2-modman</title>
 <style>
-  body { font: 15px/1.5 system-ui, sans-serif; max-width: 68rem; margin: 2rem auto; padding: 0 1rem; }
-  h2 { margin-top: 2rem; }
-  table { border-collapse: collapse; width: 100%; }
-  th, td { text-align: left; padding: .35rem .75rem .35rem 0; border-bottom: 1px solid #8884; vertical-align: top; }
-  code { font-size: .85em; }
-  .muted { opacity: .6; }
-  .online::before, .offline::before { content: "● "; }
-  .online::before { color: #2a2; }
-  .offline::before { color: #999; }
-  #error { color: #c33; }
+  :root {
+    color-scheme: light dark;
+    --accent: #e88a1d;
+    --bg: light-dark(#faf9f7, #18181b);
+    --fg: light-dark(#26241f, #e7e5e1);
+    --muted: light-dark(#6f6a61, #9d9a94);
+    --line: light-dark(#00000018, #ffffff1f);
+    --soft: light-dark(#0000000a, #ffffff0f);
+  }
+  body {
+    font: 15px/1.5 system-ui, sans-serif;
+    max-width: 70rem; margin: 2.5rem auto; padding: 0 1.25rem;
+    background: var(--bg); color: var(--fg);
+  }
+  h1 { display: flex; align-items: center; gap: .5rem; font-size: 1.5rem; letter-spacing: -.01em; margin: 0 0 1.25rem; }
+  h1 svg { width: 1.1em; height: 1.1em; fill: var(--accent); }
+  h2 { font-size: 1.05rem; margin: 2.5rem 0 .5rem; }
+  p { margin: .6rem 0; }
+
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: .45rem 1rem .45rem 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: .75rem; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); white-space: nowrap; }
+  td:last-child, th:last-child { padding-right: 0; text-align: right; }
+  tbody tr:hover { background: var(--soft); }
+
+  button, input {
+    font: inherit; color: inherit;
+    padding: .3rem .7rem; border: 1px solid var(--line); border-radius: 6px;
+    background: light-dark(#fff, #ffffff0d);
+  }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button:active { background: var(--soft); }
+  td button { padding: .1rem .55rem; font-size: .85rem; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+  code { font: .85em ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--soft); padding: .1em .35em; border-radius: 4px; }
+  .muted { color: var(--muted); }
+  .online::before, .offline::before { content: "● "; font-size: .8em; }
+  .online::before { color: #3a3; }
+  .offline::before { color: var(--muted); opacity: .6; }
+  #error { color: light-dark(#c0392b, #ff7b6b); }
+  #error:empty { display: none; }
   [hidden] { display: none; }
 </style>
-<h1>sts2-modman</h1>
+<h1><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 3 30 29H2Z"/></svg>sts2-modman</h1>
 
 <form id="login" hidden>
   <label>API token <input id="token" type="password" size="40" required autofocus></label>
