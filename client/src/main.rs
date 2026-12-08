@@ -14,6 +14,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod api;
+mod autostart;
 mod config;
 mod p2p;
 mod sync;
@@ -288,6 +289,7 @@ fn main() {
     let mut host_menu = ModMenu::new("Host mods from this computer", "No mods of your own in the mods folder");
     let web_item = MenuItem::new("Open web UI", true, None);
     let mods_item = MenuItem::new("Open mods folder", true, None);
+    let autostart_item = CheckMenuItem::new("Start at login", true, autostart::is_enabled(), None);
     let update_item = MenuItem::new(NO_CLIENT_UPDATE, false, None);
     let paste_item = MenuItem::new("Apply config from clipboard", true, None);
     let config_item = MenuItem::new("Edit config", true, None);
@@ -304,6 +306,7 @@ fn main() {
         &PredefinedMenuItem::separator(),
         &paste_item,
         &config_item,
+        &autostart_item,
         &update_item,
         &PredefinedMenuItem::separator(),
         &quit_item,
@@ -359,6 +362,12 @@ fn main() {
                     sync::server_url().and_then(|url| Ok(open::that(url)?))
                 } else if event.id == *mods_item.id() {
                     sync::mods_dir().and_then(|dir| Ok(open::that(dir)?))
+                } else if event.id == *autostart_item.id() {
+                    // The click has already flipped the tick; make it true, or flip it back.
+                    let wanted = autostart_item.is_checked();
+                    let result = autostart::set_enabled(wanted);
+                    autostart_item.set_checked(autostart::is_enabled());
+                    result
                 } else if event.id == *update_item.id() {
                     status_item.set_text("Downloading client update…");
                     let _ = to_worker.send(Request::UpdateClient);

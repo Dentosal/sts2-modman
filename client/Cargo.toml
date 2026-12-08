@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 arboard = { version = "3.7.0", default-features = false }
+auto-launch = "0.6.1"
 dirs = "7.0.0"
 hex = { version = "0.4.3", features = ["serde"] }
 notify = "9.0.0"
