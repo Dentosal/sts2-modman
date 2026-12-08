@@ -1,0 +1,6 @@
+#!/bin/sh
+# /usr/local/bin/modman-admin: make a user an admin.
+# Usage: modman-admin USERNAME
+exec runuser -u modman -- env \
+    MODMAN_DB=/var/lib/modman/modman.sqlite3 \
+    /opt/modman/bin/modman-server admin "$@"

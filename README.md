@@ -90,6 +90,8 @@ behind nginx. The files in `deploy/` are the ones installed there:
 | `deploy/modman.service` | `/etc/systemd/system/modman.service` |
 | `deploy/nginx-site` | `/etc/nginx/sites-available/modman` (certbot then adds HTTPS) |
 | `deploy/modman-invite` | `/usr/local/bin/modman-invite` |
+| `deploy/modman-admin` | `/usr/local/bin/modman-admin` |
+| `deploy/modman-unadmin` | `/usr/local/bin/modman-unadmin` |
 
 The binary is `/opt/modman/bin/modman-server`; the database and the client
 builds are in `/var/lib/modman`.
@@ -99,9 +101,14 @@ The machine is too small to compile on, so build a static binary on macOS
 `rustup target add x86_64-unknown-linux-musl`):
 
 ```sh
-./deploy/deploy.sh           # build and install the server, then restart it
+./deploy/deploy.sh           # build and install the server and the commands, then restart it
 ./deploy/deploy.sh clients   # build and upload the client binaries
 ```
 
 To invite someone, run `ssh root@sts2.dento.fi modman-invite USERNAME` and
 send them the link it prints.
+
+The web page shows only your own clients. Admins get an "Admin view"
+checkbox that shows everyone's, and which computers host and hold each mod. To make someone an admin, run
+`ssh root@sts2.dento.fi modman-admin USERNAME`; `modman-unadmin USERNAME`
+undoes it.

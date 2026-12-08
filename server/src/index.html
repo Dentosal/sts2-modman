@@ -17,7 +17,10 @@
     max-width: 70rem; margin: 2.5rem auto; padding: 0 1.25rem;
     background: var(--bg); color: var(--fg);
   }
-  h1 { display: flex; align-items: center; gap: .5rem; font-size: 1.5rem; letter-spacing: -.01em; margin: 0 0 1.25rem; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin: 0 0 1.25rem; }
+  header label { font-size: .85rem; color: var(--muted); }
+  header input { padding: 0; vertical-align: -.1em; accent-color: var(--accent); }
+  h1 { display: flex; align-items: center; gap: .5rem; font-size: 1.5rem; letter-spacing: -.01em; margin: 0; }
   h1 svg { width: 1.1em; height: 1.1em; fill: var(--accent); }
   h2 { font-size: 1.05rem; margin: 2.5rem 0 .5rem; }
   p { margin: .6rem 0; }
@@ -26,6 +29,10 @@
   th, td { text-align: left; padding: .45rem 1rem .45rem 0; border-bottom: 1px solid var(--line); vertical-align: top; }
   th { font-size: .75rem; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); white-space: nowrap; }
   td:last-child, th:last-child { padding-right: 0; text-align: right; }
+  /* "Hosted by" and "Available from" name other people's computers, so
+     outside the admin view a plain "Available" stands in for them. */
+  body:not(.adminview) #modstable :is(th, td):is(:nth-child(8), :nth-child(9)) { display: none; }
+  body.adminview #modstable :is(th, td):nth-child(7) { display: none; }
   tbody tr:hover { background: var(--soft); }
 
   button, input {
@@ -51,7 +58,10 @@
   #error:empty { display: none; }
   [hidden] { display: none; }
 </style>
-<h1><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 3 30 29H2Z"/></svg>sts2-modman</h1>
+<header>
+  <h1><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 3 30 29H2Z"/></svg>sts2-modman</h1>
+  <label id="adminviewlabel" hidden><input id="adminview" type="checkbox"> Admin view</label>
+</header>
 
 <form id="login" hidden>
   <label>API token <input id="token" type="password" size="40" required autofocus></label>
@@ -71,8 +81,8 @@
 
   <h2>Mods</h2>
   <p class="muted">In the client's system tray menu, publish a mod under “Host mods from this computer” and choose which ones to receive under “Subscribed mods”.</p>
-  <table>
-    <thead><tr><th>Mod</th><th>Owner</th><th>Version</th><th>Size</th><th>Updated</th><th>SHA-256</th><th>Hosted by</th><th>Available from</th><th></th></tr></thead>
+  <table id="modstable">
+    <thead><tr><th>Mod</th><th>Owner</th><th>Version</th><th>Size</th><th>Updated</th><th>SHA-256</th><th>Available</th><th>Hosted by</th><th>Available from</th><th></th></tr></thead>
     <tbody id="mods"></tbody>
   </table>
   <p id="nomods" class="muted" hidden>No mods registered yet.</p>
@@ -219,6 +229,7 @@ async function render() {
       fmtSize(mod.size),
       mod.sha256 ? fmtTime(mod.updated_at) : el("span", "not published yet", "muted"),
       mod.sha256 && shortHex(mod.sha256),
+      mod.sources.length ? "yes" : el("span", "no", "muted"),
       hostCell,
       mod.sources.length
         ? mod.sources.map(id => clientById.get(id)?.name ?? "?").join(", ")
@@ -231,8 +242,16 @@ async function render() {
     ]);
   }));
 
-  $("noclients").hidden = clients.length > 0;
-  $("clients").replaceChildren(...clients.map(c => row([
+  // Other people's clients, in this table and the mods one, are shown only
+  // to admins who ask. This is tidiness, not secrecy: the API gives every
+  // user the full list, as peers need it.
+  $("adminviewlabel").hidden = !me.admin;
+  const showAll = me.admin && $("adminview").checked;
+  document.body.classList.toggle("adminview", showAll);
+  const shown = clients.filter(c => showAll || c.user === username);
+  $("noclients").textContent = showAll ? "No clients have connected yet." : "None of your clients have connected yet.";
+  $("noclients").hidden = shown.length > 0;
+  $("clients").replaceChildren(...shown.map(c => row([
     c.user,
     el("span", c.name, c.online ? "online" : "offline"),
     hostPort(c.public_ip, c.port),
@@ -247,6 +266,7 @@ async function render() {
   ])));
 }
 const load = guard(render);
+$("adminview").onchange = load;
 
 function setReveal(on) {
   $("tokenview").hidden = !on;
@@ -298,6 +318,7 @@ function show() {
   const loggedIn = !!getToken();
   $("login").hidden = loggedIn;
   $("main").hidden = !loggedIn;
+  if (!loggedIn) $("adminviewlabel").hidden = true;
   setReveal(false);
   if (loggedIn) follow(); else stream?.abort();
 }

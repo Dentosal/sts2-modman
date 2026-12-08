@@ -61,6 +61,10 @@ enum Cmd {
         #[arg(long, env = "MODMAN_BASE_URL", default_value = "http://127.0.0.1:8080")]
         base_url: String,
     },
+    /// Make a user an admin, who can view everyone's clients on the web page
+    Admin { username: String },
+    /// Take a user's admin rights away
+    Unadmin { username: String },
 }
 
 type Db = Arc<Mutex<Connection>>;
@@ -288,6 +292,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/2_p2p.sql"),
     include_str!("migrations/3_copies.sql"),
     include_str!("migrations/4_named_invites.sql"),
+    include_str!("migrations/5_admin.sql"),
 ];
 
 fn open_db(path: &std::path::Path) -> rusqlite::Result<Connection> {
@@ -360,6 +365,7 @@ fn err<T>(code: StatusCode, msg: &'static str) -> AppResult<T> {
 struct AuthUser {
     id: i64,
     username: String,
+    admin: bool,
 }
 
 impl FromRequestParts<AppState> for AuthUser {
@@ -380,9 +386,9 @@ impl FromRequestParts<AppState> for AuthUser {
             .lock()
             .unwrap()
             .query_row(
-                "SELECT id, username FROM users WHERE token_hash = ?1",
+                "SELECT id, username, admin FROM users WHERE token_hash = ?1",
                 [sha256_hex(token.as_bytes())],
-                |r| Ok(AuthUser { id: r.get(0)?, username: r.get(1)? }),
+                |r| Ok(AuthUser { id: r.get(0)?, username: r.get(1)?, admin: r.get(2)? }),
             )
             .optional()?;
         user.ok_or(unauthorized)
@@ -763,7 +769,16 @@ async fn publish_version(
 }
 
 async fn me(user: AuthUser) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "username": user.username }))
+    Json(serde_json::json!({ "username": user.username, "admin": user.admin }))
+}
+
+/// Grant or revoke `username`'s admin rights, or say why not.
+fn set_admin(conn: &Connection, username: &str, admin: bool) -> Result<(), String> {
+    match conn.execute("UPDATE users SET admin = ?1 WHERE username = ?2", params![admin, username]) {
+        Ok(0) => Err(format!("there is no user named {username}")),
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!("database error: {e}")),
+    }
 }
 
 /// Issue a signup link token for `username`, or say why not.
@@ -818,6 +833,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
         },
+        cmd @ (Cmd::Admin { .. } | Cmd::Unadmin { .. }) => {
+            let admin = matches!(cmd, Cmd::Admin { .. });
+            let (Cmd::Admin { username } | Cmd::Unadmin { username }) = cmd else { unreachable!() };
+            if let Err(message) = set_admin(&conn, &username, admin) {
+                eprintln!("error: {message}");
+                std::process::exit(1);
+            }
+            println!("{username} is {} an admin", if admin { "now" } else { "no longer" });
+        }
         Cmd::Serve { listen, trust_proxy, client_builds } => {
             let state = AppState {
                 shown: Arc::new(Mutex::new(visible_state(&conn, "[]")?)),

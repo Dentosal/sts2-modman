@@ -1,0 +1,6 @@
+#!/bin/sh
+# /usr/local/bin/modman-unadmin: take a user's admin rights away.
+# Usage: modman-unadmin USERNAME
+exec runuser -u modman -- env \
+    MODMAN_DB=/var/lib/modman/modman.sqlite3 \
+    /opt/modman/bin/modman-server unadmin "$@"
