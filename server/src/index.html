@@ -75,6 +75,14 @@
 <script>
 const $ = id => document.getElementById(id);
 const getToken = () => localStorage.getItem("token");
+
+// Signup forwards here with the new account's token in the URL fragment.
+// Keep it, and take it out of the address bar and history.
+const signupToken = new URLSearchParams(location.hash.slice(1)).get("token");
+if (signupToken) {
+  localStorage.setItem("token", signupToken);
+  history.replaceState(null, "", location.pathname);
+}
 let username = null;
 
 async function api(path, method = "GET", body) {
@@ -220,6 +228,8 @@ async function follow() {
   stream?.abort();
   const mine = stream = new AbortController();
   const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  // Show the page right away; it must not wait for the stream to connect.
+  load();
   while (!mine.signal.aborted && getToken()) {
     try {
       const res = await fetch("/api/events", {
@@ -233,8 +243,9 @@ async function follow() {
         return;
       }
       if (!res.ok) throw new Error(res.statusText);
-      // Anything that happened while disconnected is picked up here.
-      await load();
+      // Picks up anything that changed while not connected, including in
+      // the moment between the first load and this.
+      render().catch(() => {});
       const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
       for (;;) {
         const { value, done } = await reader.read();

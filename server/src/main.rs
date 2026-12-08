@@ -9,12 +9,12 @@ use std::{
 };
 
 use axum::{
-    Form, Json, Router,
+    Json, Router,
     extract::{ConnectInfo, FromRef, FromRequestParts, Path, Request, State},
     http::{HeaderMap, Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{
-        Html, IntoResponse, Response,
+        Html, IntoResponse, Redirect, Response,
         sse::{Event, KeepAlive, Sse},
     },
     routing::{delete, get, put},
@@ -53,8 +53,10 @@ enum Cmd {
         #[arg(long, env = "MODMAN_CLIENT_BUILDS", default_value = "client-builds")]
         client_builds: PathBuf,
     },
-    /// Create a single-use signup link and print it
+    /// Create a single-use signup link for a new user and print it
     Invite {
+        /// Name of the account the link creates: 1-64 chars of [A-Za-z0-9_-]
+        username: String,
         /// Public URL of the server, used to build the link
         #[arg(long, env = "MODMAN_BASE_URL", default_value = "http://127.0.0.1:8080")]
         base_url: String,
@@ -265,8 +267,11 @@ async fn presence(
 /// Server-sent events: one `change` event whenever the page should reload its data.
 async fn events(_: AuthUser, State(state): State<AppState>) -> impl IntoResponse {
     // A subscriber that fell behind gets an error item; that too means "reload".
-    let stream = BroadcastStream::new(state.changes.subscribe())
+    let changes = BroadcastStream::new(state.changes.subscribe())
         .map(|_| Ok::<_, Infallible>(Event::default().event("change").data("")));
+    // Something to send at once: without it the response, headers included,
+    // is held back until the first change or keep-alive.
+    let stream = tokio_stream::once(Ok(Event::default().comment("connected"))).chain(changes);
     // The header stops nginx from buffering the stream.
     ([("x-accel-buffering", "no")], Sse::new(stream).keep_alive(KeepAlive::default()))
 }
@@ -282,6 +287,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/1_init.sql"),
     include_str!("migrations/2_p2p.sql"),
     include_str!("migrations/3_copies.sql"),
+    include_str!("migrations/4_named_invites.sql"),
 ];
 
 fn open_db(path: &std::path::Path) -> rusqlite::Result<Connection> {
@@ -385,97 +391,75 @@ impl FromRequestParts<AppState> for AuthUser {
 
 // ---- signup ----
 
-fn invite_is_valid(conn: &Connection, invite: &str) -> rusqlite::Result<bool> {
+/// The username a signup link is for, if the link is valid.
+fn invited_username(conn: &Connection, invite: &str) -> rusqlite::Result<Option<String>> {
     conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM invites WHERE token_hash = ?1 AND expires_at > unixepoch())",
+        "SELECT username FROM invites WHERE token_hash = ?1 AND expires_at > unixepoch()",
         [sha256_hex(invite.as_bytes())],
         |r| r.get(0),
     )
+    .optional()
 }
 
 const INVALID_INVITE: AppError =
     AppError::Status(StatusCode::NOT_FOUND, "invalid or expired invite");
 
-async fn signup_form(State(db): State<Db>, Path(invite): Path<String>) -> AppResult<Html<&'static str>> {
-    if !invite_is_valid(&db.lock().unwrap(), &invite)? {
+/// A confirmation page rather than creating the account outright, because
+/// chat apps fetch links to preview them, which would use the invite up.
+async fn signup_form(State(db): State<Db>, Path(invite): Path<String>) -> AppResult<Html<String>> {
+    let Some(username) = invited_username(&db.lock().unwrap(), &invite)? else {
         return Err(INVALID_INVITE);
-    }
-    Ok(Html(
+    };
+    // The username passed `valid_name` when the invite was made, so it is safe to embed.
+    Ok(Html(format!(
         r#"<!doctype html>
 <meta charset="utf-8">
 <title>sts2-modman signup</title>
 <h1>sts2-modman signup</h1>
+<p>You have been invited as <b>{username}</b>.</p>
 <form method="post">
-  <label>Username <input name="username" pattern="[A-Za-z0-9_-]{1,64}" required autofocus></label>
-  <button>Create account</button>
+  <button autofocus>Create account</button>
 </form>
-"#,
-    ))
-}
-
-#[derive(Deserialize)]
-struct SignupForm {
-    username: String,
+"#
+    )))
 }
 
 async fn signup(
     State(db): State<Db>,
     Path(invite): Path<String>,
     headers: HeaderMap,
-    Form(form): Form<SignupForm>,
 ) -> AppResult<Response> {
-    if !valid_name(&form.username) {
-        return err(StatusCode::BAD_REQUEST, "username must be 1-64 chars of [A-Za-z0-9_-]");
-    }
     let token = new_token();
 
     let mut conn = db.lock().unwrap();
-    // Consume the invite and create the user atomically; if the username is
-    // taken the transaction rolls back and the invite stays usable.
+    // Consume the invite and create the user atomically.
     let tx = conn.transaction()?;
-    let consumed = tx.execute(
-        "DELETE FROM invites WHERE token_hash = ?1 AND expires_at > unixepoch()",
-        [sha256_hex(invite.as_bytes())],
-    )?;
-    if consumed == 0 {
+    let username: Option<String> = tx
+        .query_row(
+            "DELETE FROM invites WHERE token_hash = ?1 AND expires_at > unixepoch() RETURNING username",
+            [sha256_hex(invite.as_bytes())],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(username) = username else {
         return Err(INVALID_INVITE);
-    }
-    match tx.execute(
+    };
+    // Cannot clash: invites are only issued for free names, one per name.
+    tx.execute(
         "INSERT INTO users (username, token_hash) VALUES (?1, ?2)",
-        params![form.username, sha256_hex(token.as_bytes())],
-    ) {
-        Ok(_) => {}
-        Err(rusqlite::Error::SqliteFailure(e, _))
-            if e.code == rusqlite::ErrorCode::ConstraintViolation =>
-        {
-            return err(StatusCode::CONFLICT, "username already taken");
-        }
-        Err(e) => return Err(e.into()),
-    }
+        params![username, sha256_hex(token.as_bytes())],
+    )?;
     tx.commit()?;
 
-    // Browsers get a page that stores the token in localStorage for the web UI;
-    // everything else (curl) gets plain text. Both values are safe to embed:
-    // the username passed `valid_name` and the token is hex.
-    let username = form.username;
+    // Browsers are sent on to the main page, already signed in: the token
+    // rides in the URL fragment, which the page stores and which never reaches
+    // a server or its logs. Everything else (curl) gets plain text.
     let wants_html = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains("text/html"));
     Ok(if wants_html {
-        Html(format!(
-            r#"<!doctype html>
-<meta charset="utf-8">
-<title>sts2-modman signup</title>
-<h1>Account created: {username}</h1>
-<p>Your API token:</p>
-<p><code>{token}</code></p>
-<p>It has been saved in this browser, and you can view it again from the <a href="/">mod list</a>.
-The server only keeps a hash of it, so it cannot be recovered if you lose it.</p>
-<script>localStorage.setItem("token", "{token}");</script>
-"#
-        ))
-        .into_response()
+        Redirect::to(&format!("/#token={token}")).into_response()
     } else {
         format!("Account created: {username}\nAPI token (cannot be recovered, save it now):\n{token}\n")
             .into_response()
@@ -782,20 +766,58 @@ async fn me(user: AuthUser) -> Json<serde_json::Value> {
     Json(serde_json::json!({ "username": user.username }))
 }
 
+/// Issue a signup link token for `username`, or say why not.
+fn create_invite(mut conn: Connection, username: &str) -> Result<String, String> {
+    if !valid_name(username) {
+        return Err("username must be 1-64 chars of [A-Za-z0-9_-]".into());
+    }
+    let token = new_token();
+    let attempt = (|| -> rusqlite::Result<Result<bool, String>> {
+        let tx = conn.transaction()?;
+        let taken: bool =
+            tx.query_row("SELECT EXISTS (SELECT 1 FROM users WHERE username = ?1)", [username], |r| r.get(0))?;
+        if taken {
+            return Ok(Err(format!("there is already a user named {username}")));
+        }
+        // A name can have one pending invite. Issuing another, say because the
+        // link was lost, replaces it; an expired one just goes.
+        let replaced = tx.execute(
+            "DELETE FROM invites WHERE username = ?1 AND expires_at > unixepoch()",
+            [username],
+        )? > 0;
+        tx.execute("DELETE FROM invites WHERE expires_at <= unixepoch()", [])?;
+        tx.execute(
+            "INSERT INTO invites (token_hash, username, expires_at) VALUES (?1, ?2, unixepoch() + ?3)",
+            params![sha256_hex(token.as_bytes()), username, INVITE_TTL_SECS],
+        )?;
+        tx.commit()?;
+        Ok(Ok(replaced))
+    })();
+    match attempt {
+        Ok(Ok(replaced)) => {
+            if replaced {
+                eprintln!("note: this replaces the earlier invite for {username}, whose link no longer works");
+            }
+            Ok(token)
+        }
+        Ok(Err(message)) => Err(message),
+        Err(e) => Err(format!("database error: {e}")),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let conn = open_db(&cli.db)?;
 
     match cli.cmd {
-        Cmd::Invite { base_url } => {
-            let token = new_token();
-            conn.execute(
-                "INSERT INTO invites (token_hash, expires_at) VALUES (?1, unixepoch() + ?2)",
-                params![sha256_hex(token.as_bytes()), INVITE_TTL_SECS],
-            )?;
-            println!("{}/signup/{token}", base_url.trim_end_matches('/'));
-        }
+        Cmd::Invite { username, base_url } => match create_invite(conn, &username) {
+            Ok(token) => println!("{}/signup/{token}", base_url.trim_end_matches('/')),
+            Err(message) => {
+                eprintln!("error: {message}");
+                std::process::exit(1);
+            }
+        },
         Cmd::Serve { listen, trust_proxy, client_builds } => {
             let state = AppState {
                 shown: Arc::new(Mutex::new(visible_state(&conn, "[]")?)),
