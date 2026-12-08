@@ -10,6 +10,11 @@ fn entry() -> Result<AutoLaunch> {
     // The entry points at wherever this executable is now. Self-updates keep
     // the path, but moving the file means registering again.
     let exe = std::env::current_exe().context("cannot locate this program")?;
+    // macOS runs a freshly downloaded app from a temporary copy until it has
+    // been moved, and that copy's path is gone by the next login.
+    if exe.components().any(|c| c.as_os_str() == "AppTranslocation") {
+        anyhow::bail!("move the app to Applications and open it from there first");
+    }
     AutoLaunchBuilder::new()
         .set_app_name("sts2-modman")
         .set_app_path(exe.to_str().context("this program's path is not valid UTF-8")?)

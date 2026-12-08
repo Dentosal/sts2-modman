@@ -97,10 +97,10 @@
   <h2>Get the client</h2>
   <p id="builds"></p>
   <p class="muted">
-    After the first install the client updates itself from its tray menu. A browser
-    download is not marked executable: on macOS run
-    <code>chmod +x modman-client-* &amp;&amp; xattr -d com.apple.quarantine modman-client-*</code>
-    before starting it. Then press “Copy client config” above and choose “Apply config
+    After the first install the client updates itself from its tray menu. On macOS,
+    unzip the download, move <code>sts2-modman.app</code> to Applications, and run
+    <code>xattr -dr com.apple.quarantine /Applications/sts2-modman.app</code>
+    in Terminal before opening it, as the app is not signed. Then press “Copy client config” above and choose “Apply config
     from clipboard” in the tray menu.
   </p>
 
@@ -207,7 +207,10 @@ async function render() {
     ["/api/me", "/api/mods", "/api/clients", "/api/client-builds"].map(async p => (await api(p)).json()));
   $("builds").replaceChildren(...(builds.length
     ? builds.flatMap(b => [
-        button(`${b.platform} (${fmtSize(b.size)})`, () => download(`/api/client-builds/${b.platform}`, b.file)),
+        // A build with a package is installed from that: on macOS, the app.
+        button(`${b.platform} (${fmtSize(b.size)})`, () => b.package
+          ? download(`/api/client-builds/${b.platform}/package`, b.package)
+          : download(`/api/client-builds/${b.platform}`, b.file)),
         " ",
       ])
     : [el("span", "No client builds are hosted on this server.", "muted")]));

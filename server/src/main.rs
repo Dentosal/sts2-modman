@@ -49,7 +49,9 @@ enum Cmd {
         trust_proxy: bool,
         /// Directory of client builds to offer for download and self-update,
         /// one file per platform, named modman-client-<os>-<arch>[.exe], e.g.
-        /// modman-client-macos-aarch64 or modman-client-windows-x86_64.exe
+        /// modman-client-macos-aarch64 or modman-client-windows-x86_64.exe.
+        /// A file of the same name with .app.zip added is offered for
+        /// download in its place
         #[arg(long, env = "MODMAN_CLIENT_BUILDS", default_value = "builds")]
         client_builds: PathBuf,
     },
@@ -127,6 +129,10 @@ async fn notify_after_writes(State(state): State<AppState>, request: Request, ne
 // ---- client builds ----
 
 const BUILD_PREFIX: &str = "modman-client-";
+/// Added to a build's file name, this names its package: the form to hand to
+/// someone installing by hand, where that is not the bare executable. For
+/// macOS it is the zipped application.
+const PACKAGE_SUFFIX: &str = ".app.zip";
 
 #[derive(Serialize, Clone)]
 struct BuildInfo {
@@ -136,6 +142,8 @@ struct BuildInfo {
     file: String,
     sha256: String,
     size: u64,
+    /// File name of the build's package, if there is one in the directory.
+    package: Option<String>,
 }
 
 /// Client executables the admin has placed in a directory on the server.
@@ -173,7 +181,8 @@ impl ClientBuilds {
                 sha256
             }
         };
-        Some(BuildInfo { platform: platform.to_string(), file: file.to_string(), sha256, size })
+        let package = Some(format!("{file}{PACKAGE_SUFFIX}")).filter(|p| path.with_file_name(p).is_file());
+        Some(BuildInfo { platform: platform.to_string(), file: file.to_string(), sha256, size, package })
     }
 }
 
@@ -181,23 +190,42 @@ async fn list_client_builds(_: AuthUser, State(state): State<AppState>) -> Json<
     Json(state.client_builds.list())
 }
 
+/// The executable itself, which is what a client updates to.
 async fn download_client_build(
     _: AuthUser,
     State(state): State<AppState>,
     Path(platform): Path<String>,
 ) -> AppResult<Response> {
-    let builds = state.client_builds.list();
-    let Some(build) = builds.iter().find(|b| b.platform == platform) else {
-        return err(StatusCode::NOT_FOUND, "no client build for that platform");
+    send_client_build(&state, &platform, |build| Some(build.file))
+}
+
+async fn download_client_package(
+    _: AuthUser,
+    State(state): State<AppState>,
+    Path(platform): Path<String>,
+) -> AppResult<Response> {
+    send_client_build(&state, &platform, |build| build.package)
+}
+
+/// Send the file that `pick` names from the platform's build.
+fn send_client_build(
+    state: &AppState,
+    platform: &str,
+    pick: impl Fn(BuildInfo) -> Option<String>,
+) -> AppResult<Response> {
+    const MISSING: &str = "no client build for that platform";
+    let build = state.client_builds.list().into_iter().find(|b| b.platform == platform);
+    let Some(file) = build.and_then(pick) else {
+        return err(StatusCode::NOT_FOUND, MISSING);
     };
     // The name came from a directory listing, so it cannot point elsewhere.
-    let Ok(data) = std::fs::read(state.client_builds.dir.join(&build.file)) else {
-        return err(StatusCode::NOT_FOUND, "no client build for that platform");
+    let Ok(data) = std::fs::read(state.client_builds.dir.join(&file)) else {
+        return err(StatusCode::NOT_FOUND, MISSING);
     };
     Ok((
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", build.file)),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{file}\"")),
         ],
         data,
     )
@@ -861,6 +889,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .route("/api/clients/{id}/presence", get(presence))
                 .route("/api/client-builds", get(list_client_builds))
                 .route("/api/client-builds/{platform}", get(download_client_build))
+                .route("/api/client-builds/{platform}/package", get(download_client_package))
                 .route("/api/mods", get(list_mods))
                 .route("/api/mods/{name}", put(register_mod).delete(delete_mod))
                 .route("/api/mods/{name}/host", put(set_host))

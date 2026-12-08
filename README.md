@@ -32,13 +32,24 @@ MinGW.
 ./build-clients.sh
 ```
 
-This writes three files to `builds/`:
+This writes five files to `builds/`:
 
 | File | For |
 |---|---|
 | `modman-client-macos-aarch64` | macOS, Apple Silicon |
+| `modman-client-macos-aarch64.app.zip` | the same, as an application |
 | `modman-client-macos-x86_64` | macOS, Intel |
+| `modman-client-macos-x86_64.app.zip` | the same, as an application |
 | `modman-client-windows-x86_64.exe` | Windows, 64-bit |
+
+The web page offers the macOS builds as the zipped `sts2-modman.app`, which
+starts without a terminal window. Self-updates fetch the bare executable and
+swap it in, inside the application or wherever it is. The two must be the
+same executable, or a freshly installed client offers an update at once, so
+always publish a platform's files together.
+
+The application is signed by nobody, so macOS refuses to open a downloaded
+copy until its quarantine flag is removed; the web page gives the command.
 
 To write them somewhere else, pass the directory:
 
@@ -79,6 +90,9 @@ are what Rust calls them (`std::env::consts::OS` and `ARCH`). To support
 another platform, build the client for it and add the file under that name; to
 have the script do it, add a line to the `builds` list at the top of
 `build-clients.sh`.
+
+If a file of the same name with `.app.zip` added is next to a build, the web
+page's download button gives that instead.
 
 ## Deploying the server
 
