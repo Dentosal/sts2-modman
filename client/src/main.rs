@@ -7,7 +7,7 @@
 //! `modman-client --once` does a single sync and exits. `--headless` runs
 //! without the tray: it stays online to serve peers, publishes hosted mods as
 //! they change, prints each status, and takes commands on stdin, one per
-//! line: `check`, `sync`, `host NAME`, `unhost NAME`.
+//! line: `check`, `sync`, `host NAME`, `unhost NAME`, `update`.
 
 // No console window on Windows.
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -16,6 +16,7 @@ mod api;
 mod config;
 mod p2p;
 mod sync;
+mod update;
 mod watch;
 
 use std::{
@@ -48,11 +49,15 @@ enum Request {
     /// Publish hosted mods and install updates.
     Sync,
     SetHost(String, bool),
+    /// Replace this program with the build the server hosts, and restart.
+    UpdateClient,
 }
 
 /// Checks requested sooner than this after the previous run are skipped:
 /// hovering and then clicking the tray icon asks twice.
 const CHECK_INTERVAL: Duration = Duration::from_secs(3);
+
+const NO_CLIENT_UPDATE: &str = "No client update available";
 
 /// A plain orange spire (triangle), drawn in code to avoid shipping an image.
 fn icon() -> Icon {
@@ -123,6 +128,18 @@ fn worker(
                 // Publish the newly hosted mod, but leave installing updates to "Sync now".
                 next = Some(Mode::Publish);
             }
+            Ok(Request::UpdateClient) => match syncer.as_ref().map(|s| s.update_client()) {
+                Some(Ok(())) => {
+                    // Whoever shows our reports also knows how to shut down cleanly.
+                    let status = "Update installed, restarting…".to_string();
+                    return report(Outcome { status, restart: true, ..Outcome::default() });
+                }
+                Some(Err(e)) => {
+                    note = Some(format!("Error: {e:#}"));
+                    next = Some(Mode::Check);
+                }
+                None => {}
+            },
             Err(mpsc::RecvError) => return,
         }
     }
@@ -182,7 +199,15 @@ fn main() {
             .iter()
             .map(|(name, hosted)| format!("{name}{}", if *hosted { " (hosting)" } else { "" }))
             .collect();
-        println!("  can host: {} | pending: {}", hostable.join(", "), outcome.pending);
+        println!(
+            "  can host: {} | pending: {} | client update: {}",
+            hostable.join(", "),
+            outcome.pending,
+            outcome.client_update
+        );
+        if outcome.restart {
+            update::restart();
+        }
     };
     if args.iter().any(|a| a == "--once") {
         // With no sender left the worker returns after its first run.
@@ -199,6 +224,7 @@ fn main() {
                     ["sync"] => Request::Sync,
                     ["host", name] => Request::SetHost(name.to_string(), true),
                     ["unhost", name] => Request::SetHost(name.to_string(), false),
+                    ["update"] => Request::UpdateClient,
                     _ => continue,
                 };
                 let _ = commands.send(request);
@@ -247,6 +273,7 @@ fn main() {
     let mut host_menu = HostMenu::new();
     let web_item = MenuItem::new("Open web UI", true, None);
     let mods_item = MenuItem::new("Open mods folder", true, None);
+    let update_item = MenuItem::new(NO_CLIENT_UPDATE, false, None);
     let paste_item = MenuItem::new("Apply config from clipboard", true, None);
     let config_item = MenuItem::new("Edit config", true, None);
     let quit_item = MenuItem::new("Quit", true, None);
@@ -261,6 +288,7 @@ fn main() {
         &PredefinedMenuItem::separator(),
         &paste_item,
         &config_item,
+        &update_item,
         &PredefinedMenuItem::separator(),
         &quit_item,
     ])
@@ -292,6 +320,13 @@ fn main() {
                     n => format!("Sync now ({n} pending)"),
                 });
                 host_menu.update(&outcome.hostable);
+                update_item.set_enabled(outcome.client_update);
+                update_item.set_text(if outcome.client_update { "Install client update" } else { NO_CLIENT_UPDATE });
+                if outcome.restart {
+                    // Dropping the icon first keeps a dead one out of the Windows tray.
+                    tray = None;
+                    update::restart();
+                }
             }
             Event::UserEvent(UserEvent::Menu(event)) => {
                 let result = if event.id == *sync_item.id() {
@@ -304,6 +339,10 @@ fn main() {
                     sync::server_url().and_then(|url| Ok(open::that(url)?))
                 } else if event.id == *mods_item.id() {
                     sync::mods_dir().and_then(|dir| Ok(open::that(dir)?))
+                } else if event.id == *update_item.id() {
+                    status_item.set_text("Downloading client update…");
+                    let _ = to_worker.send(Request::UpdateClient);
+                    Ok(())
                 } else if event.id == *paste_item.id() {
                     // Check straight away so the status line shows whether it worked.
                     config::apply_clipboard().map(|()| drop(to_worker.send(Request::Check { force: true })))

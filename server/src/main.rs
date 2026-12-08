@@ -47,6 +47,11 @@ enum Cmd {
         /// reverse proxy that sets it, otherwise clients can spoof their address.
         #[arg(long, env = "MODMAN_TRUST_PROXY")]
         trust_proxy: bool,
+        /// Directory of client builds to offer for download and self-update,
+        /// one file per platform, named modman-client-<os>-<arch>[.exe], e.g.
+        /// modman-client-macos-aarch64 or modman-client-windows-x86_64.exe
+        #[arg(long, env = "MODMAN_CLIENT_BUILDS", default_value = "client-builds")]
+        client_builds: PathBuf,
     },
     /// Create a single-use signup link and print it
     Invite {
@@ -69,6 +74,7 @@ struct AppState {
     /// Number of open presence connections per client id. A client is online
     /// exactly while it holds at least one.
     online: Arc<Mutex<HashMap<i64, usize>>>,
+    client_builds: Arc<ClientBuilds>,
 }
 
 impl AppState {
@@ -110,6 +116,86 @@ async fn notify_after_writes(State(state): State<AppState>, request: Request, ne
         state.notify_if_changed();
     }
     response
+}
+
+// ---- client builds ----
+
+const BUILD_PREFIX: &str = "modman-client-";
+
+#[derive(Serialize, Clone)]
+struct BuildInfo {
+    /// `<os>-<arch>`, as the client reports its own platform.
+    platform: String,
+    /// File name to save a download as.
+    file: String,
+    sha256: String,
+    size: u64,
+}
+
+/// Client executables the admin has placed in a directory on the server.
+struct ClientBuilds {
+    dir: PathBuf,
+    /// Hashes by path, valid while the file's size and modification time stay
+    /// the same, so a build is hashed once and not on every request.
+    hashes: Mutex<HashMap<PathBuf, (u64, std::time::SystemTime, String)>>,
+}
+
+impl ClientBuilds {
+    /// The builds currently in the directory. A missing directory means none.
+    fn list(&self) -> Vec<BuildInfo> {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else { return Vec::new() };
+        let mut builds: Vec<BuildInfo> = entries.flatten().filter_map(|e| self.describe(&e.path())).collect();
+        builds.sort_by(|a, b| a.platform.cmp(&b.platform));
+        builds
+    }
+
+    fn describe(&self, path: &std::path::Path) -> Option<BuildInfo> {
+        let file = path.file_name()?.to_str()?;
+        let platform = file.strip_prefix(BUILD_PREFIX)?;
+        let platform = platform.strip_suffix(".exe").unwrap_or(platform);
+        if !valid_name(platform) {
+            return None;
+        }
+        let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+        let (size, modified) = (meta.len(), meta.modified().ok()?);
+        let mut hashes = self.hashes.lock().unwrap();
+        let sha256 = match hashes.get(path) {
+            Some((s, m, sha256)) if (*s, *m) == (size, modified) => sha256.clone(),
+            _ => {
+                let sha256 = sha256_hex(&std::fs::read(path).ok()?);
+                hashes.insert(path.to_path_buf(), (size, modified, sha256.clone()));
+                sha256
+            }
+        };
+        Some(BuildInfo { platform: platform.to_string(), file: file.to_string(), sha256, size })
+    }
+}
+
+async fn list_client_builds(_: AuthUser, State(state): State<AppState>) -> Json<Vec<BuildInfo>> {
+    Json(state.client_builds.list())
+}
+
+async fn download_client_build(
+    _: AuthUser,
+    State(state): State<AppState>,
+    Path(platform): Path<String>,
+) -> AppResult<Response> {
+    let builds = state.client_builds.list();
+    let Some(build) = builds.iter().find(|b| b.platform == platform) else {
+        return err(StatusCode::NOT_FOUND, "no client build for that platform");
+    };
+    // The name came from a directory listing, so it cannot point elsewhere.
+    let Ok(data) = std::fs::read(state.client_builds.dir.join(&build.file)) else {
+        return err(StatusCode::NOT_FOUND, "no client build for that platform");
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", build.file)),
+        ],
+        data,
+    )
+        .into_response())
 }
 
 /// Marks a client online for as long as it is alive.
@@ -710,13 +796,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             println!("{}/signup/{token}", base_url.trim_end_matches('/'));
         }
-        Cmd::Serve { listen, trust_proxy } => {
+        Cmd::Serve { listen, trust_proxy, client_builds } => {
             let state = AppState {
                 shown: Arc::new(Mutex::new(visible_state(&conn, "[]")?)),
                 db: Arc::new(Mutex::new(conn)),
                 trust_proxy,
                 changes: broadcast::channel(16).0,
                 online: Arc::default(),
+                client_builds: Arc::new(ClientBuilds { dir: client_builds, hashes: Mutex::default() }),
             };
             let app = Router::new()
                 .route("/", get(async || Html(include_str!("index.html"))))
@@ -726,6 +813,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .route("/api/clients", get(list_clients).put(announce))
                 .route("/api/clients/{id}", delete(delete_client))
                 .route("/api/clients/{id}/presence", get(presence))
+                .route("/api/client-builds", get(list_client_builds))
+                .route("/api/client-builds/{platform}", get(download_client_build))
                 .route("/api/mods", get(list_mods))
                 .route("/api/mods/{name}", put(register_mod).delete(delete_mod))
                 .route("/api/mods/{name}/host", put(set_host))

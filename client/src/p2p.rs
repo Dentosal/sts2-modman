@@ -244,8 +244,16 @@ fn serve_one(stream: TcpStream, private_key: &[u8], shared: &Shared) -> Result<(
 /// Bind the peer port, falling back to any free port if the preferred one is taken
 /// (e.g. by a second instance on the same computer).
 pub fn listen(preferred_port: u16) -> Result<(TcpListener, u16)> {
-    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, preferred_port))
-        .or_else(|_| TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)))
+    // After a self-update the previous instance may still be letting go of the
+    // port, so give it a moment before settling for another one.
+    let preferred = (0..15).find_map(|attempt| {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(200));
+        }
+        TcpListener::bind((Ipv4Addr::UNSPECIFIED, preferred_port)).ok()
+    });
+    let listener = preferred
+        .map_or_else(|| TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)), Ok)
         .context("cannot open a port for peers")?;
     let port = listener.local_addr()?.port();
     Ok((listener, port))

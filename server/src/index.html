@@ -60,6 +60,16 @@
     <tbody id="clients"></tbody>
   </table>
   <p id="noclients" class="muted" hidden>No clients have connected yet.</p>
+
+  <h2>Get the client</h2>
+  <p id="builds"></p>
+  <p class="muted">
+    After the first install the client updates itself from its tray menu. A browser
+    download is not marked executable: on macOS run
+    <code>chmod +x modman-client-* &amp;&amp; xattr -d com.apple.quarantine modman-client-*</code>
+    before starting it. Then press “Copy client config” above and choose “Apply config
+    from clipboard” in the tray menu.
+  </p>
 </div>
 
 <script>
@@ -130,9 +140,25 @@ function guard(fn) {
   };
 }
 
+// Downloads need the Authorization header, so a plain link won't do.
+async function download(path, filename) {
+  const res = await api(path);
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(await res.blob());
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
 async function render() {
-  const [me, mods, clients] = await Promise.all(
-    ["/api/me", "/api/mods", "/api/clients"].map(async p => (await api(p)).json()));
+  const [me, mods, clients, builds] = await Promise.all(
+    ["/api/me", "/api/mods", "/api/clients", "/api/client-builds"].map(async p => (await api(p)).json()));
+  $("builds").replaceChildren(...(builds.length
+    ? builds.flatMap(b => [
+        button(`${b.platform} (${fmtSize(b.size)})`, () => download(`/api/client-builds/${b.platform}`, b.file)),
+        " ",
+      ])
+    : [el("span", "No client builds are hosted on this server.", "muted")]));
   username = me.username;
   $("username").textContent = username;
   const clientById = new Map(clients.map(c => [c.id, c]));

@@ -46,6 +46,14 @@ pub struct RemoteClient {
     pub port: u16,
 }
 
+/// A client executable the server offers for download.
+#[derive(Deserialize)]
+pub struct ClientBuild {
+    pub platform: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
 #[derive(Serialize)]
 pub struct Publish<'a> {
     pub client_id: i64,
@@ -64,6 +72,12 @@ impl Server {
     /// For ordinary, short requests.
     pub fn new(config: &Config) -> Self {
         Self::with_timeouts(config, Some(Duration::from_secs(30)))
+    }
+
+    /// For downloading a client build, which is much larger than anything
+    /// else fetched from the server.
+    pub fn for_download(config: &Config) -> Self {
+        Self::with_timeouts(config, Some(Duration::from_secs(15 * 60)))
     }
 
     /// For [`Server::hold_presence`], which stays open indefinitely. The
@@ -148,6 +162,18 @@ impl Server {
 
     pub fn clients(&self) -> Result<Vec<RemoteClient>> {
         self.get("/api/clients")
+    }
+
+    pub fn client_builds(&self) -> Result<Vec<ClientBuild>> {
+        self.get("/api/client-builds")
+    }
+
+    pub fn download_client_build(&self, platform: &str, size: u64) -> Result<Vec<u8>> {
+        let req = self
+            .agent
+            .get(format!("{}/api/client-builds/{platform}", self.base))
+            .header("Authorization", &self.auth);
+        Ok(Self::check(req.call())?.with_config().limit(size).read_to_vec()?)
     }
 
     /// Claim a mod name for this user. Succeeds if they already own it.

@@ -38,6 +38,7 @@ use sha2::{Digest, Sha256};
 use crate::api::{Announce, Me, Publish, RemoteClient, RemoteMod, Server};
 use crate::config::{self, Config, Identity};
 use crate::p2p::{self, Served, Shared};
+use crate::update;
 use crate::watch::Watcher;
 
 const MAX_MOD_SIZE: u64 = 256 * 1024 * 1024;
@@ -161,6 +162,10 @@ pub struct Outcome {
     pub pending: usize,
     /// Mods this computer could host, by name, and whether it currently does.
     pub hostable: Vec<(String, bool)>,
+    /// The server offers a different build of this program.
+    pub client_update: bool,
+    /// An update was installed: the program should start itself again.
+    pub restart: bool,
 }
 
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
@@ -406,9 +411,17 @@ impl Syncer {
         server.set_host(name, host.then_some(id))
     }
 
+    /// Replace this program with the build the server hosts.
+    pub fn update_client(&self) -> Result<()> {
+        update::install(&Server::for_download(&Config::load()?))
+    }
+
     pub fn run(&mut self, mode: Mode) -> Outcome {
         let mut outcome = Outcome::default();
-        let result = Config::load().and_then(|config| self.sync(&config, mode, &mut outcome.hostable));
+        let config = Config::load();
+        // Looked up on its own so that trouble with mods does not hide it, or the reverse.
+        outcome.client_update = config.as_ref().is_ok_and(|c| update::available(&Server::new(c)).unwrap_or(false));
+        let result = config.and_then(|config| self.sync(&config, mode, &mut outcome.hostable));
         match result {
             Ok(summary) => {
                 outcome.pending = summary.pending();
