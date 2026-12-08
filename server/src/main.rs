@@ -7,15 +7,21 @@ use std::{
 
 use axum::{
     Form, Json, Router,
-    extract::{ConnectInfo, FromRef, FromRequestParts, Path, State},
-    http::{HeaderMap, StatusCode, header, request::Parts},
-    response::{Html, IntoResponse, Response},
+    extract::{ConnectInfo, FromRef, FromRequestParts, Path, Request, State},
+    http::{HeaderMap, Method, StatusCode, header, request::Parts},
+    middleware::{self, Next},
+    response::{
+        Html, IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
     routing::{delete, get, put},
 };
 use clap::{Parser, Subcommand};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::broadcast;
+use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 
 /// A client counts as online if it sent a heartbeat this recently.
 const ONLINE_SECS: i64 = 180;
@@ -55,6 +61,54 @@ type Db = Arc<Mutex<Connection>>;
 struct AppState {
     db: Db,
     trust_proxy: bool,
+    /// Signals open web pages that what they show is out of date.
+    changes: broadcast::Sender<()>,
+    /// What the web UI displayed as of the last signal; see [`visible_state`].
+    shown: Arc<Mutex<String>>,
+}
+
+impl AppState {
+    /// Signal open web pages if anything they display has changed. Comparing
+    /// snapshots, rather than signalling from each handler, also catches
+    /// changes nobody requested, like a client timing out to offline, and
+    /// stays quiet for heartbeats that change nothing visible.
+    fn notify_if_changed(&self) {
+        let Ok(now) = visible_state(&self.db.lock().unwrap()) else { return };
+        let mut shown = self.shown.lock().unwrap();
+        if *shown != now {
+            *shown = now;
+            let _ = self.changes.send(());
+        }
+    }
+}
+
+/// Everything the web UI displays, as one comparable string.
+fn visible_state(conn: &Connection) -> rusqlite::Result<String> {
+    let mods = query_mods(conn)?;
+    let mut clients = query_clients(conn)?;
+    for client in clients.iter_mut().filter(|c| c.online) {
+        // Shown only for offline clients, and it moves on every heartbeat.
+        client.last_seen = 0;
+    }
+    Ok(serde_json::to_string(&(mods, clients)).unwrap_or_default())
+}
+
+async fn notify_after_writes(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let is_write = request.method() != Method::GET;
+    let response = next.run(request).await;
+    if is_write {
+        state.notify_if_changed();
+    }
+    response
+}
+
+/// Server-sent events: one `change` event whenever the page should reload its data.
+async fn events(_: AuthUser, State(state): State<AppState>) -> impl IntoResponse {
+    // A subscriber that fell behind gets an error item; that too means "reload".
+    let stream = BroadcastStream::new(state.changes.subscribe())
+        .map(|_| Ok::<_, std::convert::Infallible>(Event::default().event("change").data("")));
+    // The header stops nginx from buffering the stream.
+    ([("x-accel-buffering", "no")], Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 impl FromRef<AppState> for Db {
@@ -362,15 +416,17 @@ struct ClientInfo {
 }
 
 async fn list_clients(_: AuthUser, State(db): State<Db>) -> AppResult<Json<Vec<ClientInfo>>> {
-    let conn = db.lock().unwrap();
+    Ok(Json(query_clients(&db.lock().unwrap())?))
+}
+
+fn query_clients(conn: &Connection) -> rusqlite::Result<Vec<ClientInfo>> {
     let mut stmt = conn.prepare(
         "SELECT c.id, u.username, c.name, c.public_key, c.public_ip, c.local_ip, c.port,
                 c.last_seen, c.last_seen > unixepoch() - ?1
          FROM clients c JOIN users u ON u.id = c.user_id
          ORDER BY u.username, c.name, c.id",
     )?;
-    let clients = stmt
-        .query_map([ONLINE_SECS], |r| {
+    stmt.query_map([ONLINE_SECS], |r| {
             Ok(ClientInfo {
                 id: r.get(0)?,
                 user: r.get(1)?,
@@ -383,8 +439,7 @@ async fn list_clients(_: AuthUser, State(db): State<Db>) -> AppResult<Json<Vec<C
                 online: r.get(8)?,
             })
         })?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(Json(clients))
+        .collect()
 }
 
 /// Forget one of the caller's own clients. Mods it hosted are left without a host.
@@ -421,7 +476,10 @@ struct ModInfo {
 }
 
 async fn list_mods(_: AuthUser, State(db): State<Db>) -> AppResult<Json<Vec<ModInfo>>> {
-    let conn = db.lock().unwrap();
+    Ok(Json(query_mods(&db.lock().unwrap())?))
+}
+
+fn query_mods(conn: &Connection) -> rusqlite::Result<Vec<ModInfo>> {
     let mut stmt = conn.prepare(
         "SELECT m.name, u.username, m.host_client_id, m.version, m.sha256, m.size, m.updated_at,
                 (SELECT json_group_array(c.id)
@@ -431,8 +489,7 @@ async fn list_mods(_: AuthUser, State(db): State<Db>) -> AppResult<Json<Vec<ModI
          FROM mods m JOIN users u ON u.id = m.user_id
          ORDER BY m.name",
     )?;
-    let mods = stmt
-        .query_map([ONLINE_SECS], |r| {
+    stmt.query_map([ONLINE_SECS], |r| {
             let sources: String = r.get(7)?;
             Ok(ModInfo {
                 name: r.get(0)?,
@@ -445,8 +502,7 @@ async fn list_mods(_: AuthUser, State(db): State<Db>) -> AppResult<Json<Vec<ModI
                 updated_at: r.get(6)?,
             })
         })?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(Json(mods))
+        .collect()
 }
 
 /// Register a mod name for the caller. Idempotent for the owner.
@@ -576,17 +632,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}/signup/{token}", base_url.trim_end_matches('/'));
         }
         Cmd::Serve { listen, trust_proxy } => {
+            let state = AppState {
+                shown: Arc::new(Mutex::new(visible_state(&conn)?)),
+                db: Arc::new(Mutex::new(conn)),
+                trust_proxy,
+                changes: broadcast::channel(16).0,
+            };
+            // Clients go offline by not reporting in, which no request announces.
+            let ticker = state.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+                loop {
+                    interval.tick().await;
+                    ticker.notify_if_changed();
+                }
+            });
             let app = Router::new()
                 .route("/", get(async || Html(include_str!("index.html"))))
                 .route("/signup/{invite}", get(signup_form).post(signup))
                 .route("/api/me", get(me))
+                .route("/api/events", get(events))
                 .route("/api/clients", get(list_clients).put(heartbeat))
                 .route("/api/clients/{id}", delete(delete_client))
                 .route("/api/mods", get(list_mods))
                 .route("/api/mods/{name}", put(register_mod).delete(delete_mod))
                 .route("/api/mods/{name}/host", put(set_host))
                 .route("/api/mods/{name}/version", put(publish_version))
-                .with_state(AppState { db: Arc::new(Mutex::new(conn)), trust_proxy });
+                .layer(middleware::from_fn_with_state(state.clone(), notify_after_writes))
+                .with_state(state);
             let listener = tokio::net::TcpListener::bind(listen).await?;
             eprintln!("listening on http://{listen}");
             axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;

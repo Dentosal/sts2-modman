@@ -186,12 +186,49 @@ function setReveal(on) {
   $("reveal").textContent = on ? "Hide token" : "Show token";
 }
 
+// Follows the server's change events and re-renders on each, so the page
+// stays current without polling. EventSource cannot send the Authorization
+// header, hence fetch and a hand-read stream.
+let stream = null;
+async function follow() {
+  stream?.abort();
+  const mine = stream = new AbortController();
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  while (!mine.signal.aborted && getToken()) {
+    try {
+      const res = await fetch("/api/events", {
+        headers: { Authorization: "Bearer " + getToken() },
+        signal: mine.signal,
+      });
+      if (res.status === 401) {
+        localStorage.removeItem("token");
+        show();
+        $("error").textContent = "Token was rejected.";
+        return;
+      }
+      if (!res.ok) throw new Error(res.statusText);
+      // Anything that happened while disconnected is picked up here.
+      await load();
+      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        // Keep-alive comments also arrive here; only real events reload.
+        if (value.includes("event: change")) render().catch(() => {});
+      }
+    } catch {
+      if (mine.signal.aborted) return;
+    }
+    await wait(3000);
+  }
+}
+
 function show() {
   const loggedIn = !!getToken();
   $("login").hidden = loggedIn;
   $("main").hidden = !loggedIn;
   setReveal(false);
-  if (loggedIn) load();
+  if (loggedIn) follow(); else stream?.abort();
 }
 
 $("login").onsubmit = e => {
@@ -225,7 +262,5 @@ $("copyconfig").onclick = guard(async () => {
   setTimeout(() => { button.textContent = "Copy client config"; }, 4000);
 });
 $("refresh").onclick = load;
-// Keep online status fresh while the page is open, without wiping a shown error.
-setInterval(() => { if (getToken() && !document.hidden) render().catch(() => {}); }, 30000);
 show();
 </script>
