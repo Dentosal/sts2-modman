@@ -91,11 +91,21 @@ impl Config {
     }
 }
 
+/// Asked of the system once: the name is sent with every announcement.
 fn hostname() -> Option<String> {
-    let out = std::process::Command::new("hostname").output().ok()?;
-    let name = String::from_utf8(out.stdout).ok()?;
-    let name = name.trim().trim_end_matches(".local");
-    (!name.is_empty()).then(|| name.to_string())
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let mut command = std::process::Command::new("hostname");
+        // The client has no console on Windows, so one would be opened for
+        // the command, and flash on screen.
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000); // CREATE_NO_WINDOW
+        let out = command.output().ok()?;
+        let name = String::from_utf8(out.stdout).ok()?;
+        let name = name.trim().trim_end_matches(".local");
+        (!name.is_empty()).then(|| name.to_string())
+    })
+    .clone()
 }
 
 pub fn app_dir() -> Result<PathBuf> {
