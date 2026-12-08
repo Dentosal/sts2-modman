@@ -2,8 +2,10 @@
 
 A small mod manager for Slay the Spire 2, for a group of friends.
 
-- `server/` is the coordination server and its web UI. It stores no mod files.
-- `client/` is the system tray client. Clients exchange mod files directly.
+- `server/` is the server and its web UI. It keeps the current version of
+  every mod.
+- `client/` is the system tray client. It uploads the mods its computer hosts
+  and downloads the ones it is subscribed to.
 
 ## Publishing client binaries
 
@@ -107,8 +109,13 @@ behind nginx. The files in `deploy/` are the ones installed there:
 | `deploy/modman-admin` | `/usr/local/bin/modman-admin` |
 | `deploy/modman-unadmin` | `/usr/local/bin/modman-unadmin` |
 
-The binary is `/opt/modman/bin/modman-server`; the database and the client
-builds are in `/var/lib/modman`.
+The binary is `/opt/modman/bin/modman-server`; the database
+(`modman.sqlite3`), the mods (`mods/`, one zip each) and the client builds
+(`builds/`) are in `/var/lib/modman`.
+
+`deploy.sh` does not touch nginx. The installed site has certbot's additions,
+so a change to `deploy/nginx-site` is copied into it by hand, followed by
+`nginx -t && systemctl reload nginx`.
 
 The machine is too small to compile on, so build a static binary on macOS
 (one-time setup: `brew install filosottile/musl-cross/musl-cross` and
@@ -123,6 +130,7 @@ To invite someone, run `ssh root@sts2.dento.fi modman-invite USERNAME` and
 send them the link it prints.
 
 The web page shows only your own clients. Admins get an "Admin view"
-checkbox that shows everyone's, and which computers host and hold each mod. To make someone an admin, run
+checkbox that shows everyone's, and which computers host each mod and are up
+to date with it. To make someone an admin, run
 `ssh root@sts2.dento.fi modman-admin USERNAME`; `modman-unadmin USERNAME`
 undoes it.

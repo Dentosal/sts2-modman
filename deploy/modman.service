@@ -1,6 +1,6 @@
 # /etc/systemd/system/modman.service
 [Unit]
-Description=sts2-modman coordination server
+Description=sts2-modman server
 After=network.target
 
 [Service]
@@ -9,14 +9,13 @@ Group=modman
 WorkingDirectory=/var/lib/modman
 ExecStart=/opt/modman/bin/modman-server serve
 Environment=MODMAN_DB=/var/lib/modman/modman.sqlite3
+Environment=MODMAN_MODS=/var/lib/modman/mods
 Environment=MODMAN_CLIENT_BUILDS=/var/lib/modman/builds
 Environment=MODMAN_LISTEN=127.0.0.1:3056
-# nginx is the only thing that can reach the port, and it sets X-Forwarded-For.
-Environment=MODMAN_TRUST_PROXY=true
 Restart=on-failure
 RestartSec=5
 
-# Sandboxing: the server only writes its database and talks over the loopback.
+# Sandboxing: the server only writes its database and the mods' files, and talks over the loopback.
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/modman

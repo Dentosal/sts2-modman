@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     convert::Infallible,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     pin::Pin,
     task::{Context, Poll},
     path::PathBuf,
@@ -10,7 +10,8 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, FromRef, FromRequestParts, Path, Request, State},
+    body::Body,
+    extract::{FromRef, FromRequestParts, Path, Query, Request, State},
     http::{HeaderMap, Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{
@@ -23,10 +24,13 @@ use clap::{Parser, Subcommand};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::broadcast;
+use tokio::{io::AsyncWriteExt, sync::broadcast};
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
+use tokio_util::io::ReaderStream;
 
 const INVITE_TTL_SECS: i64 = 7 * 24 * 3600;
+/// Largest zip accepted for a mod. The client has the same limit.
+const MAX_MOD_SIZE: u64 = 256 * 1024 * 1024;
 
 #[derive(Parser)]
 struct Cli {
@@ -43,10 +47,9 @@ enum Cmd {
     Serve {
         #[arg(long, env = "MODMAN_LISTEN", default_value = "127.0.0.1:8080")]
         listen: SocketAddr,
-        /// Take client addresses from X-Forwarded-For. Enable only behind a
-        /// reverse proxy that sets it, otherwise clients can spoof their address.
-        #[arg(long, env = "MODMAN_TRUST_PROXY")]
-        trust_proxy: bool,
+        /// Directory the mods' zip files are kept in; created if missing
+        #[arg(long, env = "MODMAN_MODS", default_value = "mods")]
+        mods: PathBuf,
         /// Directory of client builds to offer for download and self-update,
         /// one file per platform, named modman-client-<os>-<arch>[.exe], e.g.
         /// modman-client-macos-aarch64 or modman-client-windows-x86_64.exe.
@@ -74,7 +77,8 @@ type Db = Arc<Mutex<Connection>>;
 #[derive(Clone)]
 struct AppState {
     db: Db,
-    trust_proxy: bool,
+    /// Where the current zip of each published mod is kept, as `<name>.zip`.
+    mods_dir: Arc<PathBuf>,
     /// Signals open web pages that what they show is out of date.
     changes: broadcast::Sender<()>,
     /// What the web UI displayed as of the last signal; see [`visible_state`].
@@ -108,7 +112,7 @@ impl AppState {
 
 /// Everything the web UI displays, as one comparable string.
 fn visible_state(conn: &Connection, online: &str) -> rusqlite::Result<String> {
-    let mods = query_mods(conn, online)?;
+    let mods = query_mods(conn)?;
     let mut clients = query_clients(conn, online)?;
     for client in clients.iter_mut().filter(|c| c.online) {
         // Shown only for offline clients, and it moves on every announcement.
@@ -321,6 +325,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/3_copies.sql"),
     include_str!("migrations/4_named_invites.sql"),
     include_str!("migrations/5_admin.sql"),
+    include_str!("migrations/6_hosted.sql"),
 ];
 
 fn open_db(path: &std::path::Path) -> rusqlite::Result<Connection> {
@@ -348,7 +353,7 @@ fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
-/// 32 bytes as lowercase hex: the shape of both SHA-256 hashes and public keys.
+/// 32 bytes as lowercase hex: the shape of both SHA-256 hashes and client keys.
 fn valid_hex32(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -363,6 +368,13 @@ fn valid_name(s: &str) -> bool {
 enum AppError {
     Status(StatusCode, &'static str),
     Db(rusqlite::Error),
+    Io(std::io::Error),
+}
+
+impl From<std::io::Error> for AppError {
+    fn from(e: std::io::Error) -> Self {
+        AppError::Io(e)
+    }
 }
 
 impl From<rusqlite::Error> for AppError {
@@ -377,6 +389,10 @@ impl IntoResponse for AppError {
             AppError::Status(code, msg) => (code, format!("{msg}\n")).into_response(),
             AppError::Db(e) => {
                 eprintln!("database error: {e}");
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal error\n").into_response()
+            }
+            AppError::Io(e) => {
+                eprintln!("file error: {e}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error\n").into_response()
             }
         }
@@ -504,68 +520,44 @@ async fn signup(
 
 #[derive(Deserialize)]
 struct Announce {
-    public_key: String,
+    /// Random, made up by the client, and how it is recognised from then on.
+    key: String,
     name: String,
-    port: u16,
-    local_ip: Option<IpAddr>,
-    /// Mods this client can serve to peers right now: name -> sha256 of its copy.
+    /// Mods this client holds right now: name -> sha256 of its copy.
     #[serde(default)]
     have: HashMap<String, String>,
 }
 
 /// Called by a client when it starts and whenever its details change:
-/// registers it on first contact and records its address and what it can
-/// serve. Being online is separate; see [`presence`].
+/// registers it on first contact and records which mods it holds. Being
+/// online is separate; see [`presence`].
 async fn announce(
     user: AuthUser,
-    State(state): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
+    State(db): State<Db>,
     Json(hb): Json<Announce>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if !valid_hex32(&hb.public_key) {
-        return err(StatusCode::BAD_REQUEST, "public_key must be 64 lowercase hex chars");
+    if !valid_hex32(&hb.key) {
+        return err(StatusCode::BAD_REQUEST, "key must be 64 lowercase hex chars");
     }
     if hb.name.is_empty() || hb.name.len() > 64 || hb.name.chars().any(char::is_control) {
         return err(StatusCode::BAD_REQUEST, "name must be 1-64 printable chars");
     }
-    if hb.port == 0 {
-        return err(StatusCode::BAD_REQUEST, "port must not be 0");
-    }
-    // Behind a reverse proxy the peer is the proxy; the entry it appended is last.
-    let forwarded = headers
-        .get("x-forwarded-for")
-        .filter(|_| state.trust_proxy)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.rsplit(',').next())
-        .and_then(|v| v.trim().parse::<IpAddr>().ok());
-    let public_ip = forwarded.unwrap_or(peer.ip()).to_canonical();
 
-    let mut conn = state.db.lock().unwrap();
+    let mut conn = db.lock().unwrap();
     let tx = conn.transaction()?;
     // The WHERE clause makes this a no-op if the key belongs to another user.
     let id: Option<i64> = tx
         .query_row(
-            "INSERT INTO clients (user_id, public_key, name, public_ip, local_ip, port, last_seen)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch())
-             ON CONFLICT (public_key) DO UPDATE SET
-                 name = excluded.name, public_ip = excluded.public_ip,
-                 local_ip = excluded.local_ip, port = excluded.port, last_seen = unixepoch()
+            "INSERT INTO clients (user_id, key, name, last_seen) VALUES (?1, ?2, ?3, unixepoch())
+             ON CONFLICT (key) DO UPDATE SET name = excluded.name, last_seen = unixepoch()
              WHERE clients.user_id = excluded.user_id
              RETURNING id",
-            params![
-                user.id,
-                hb.public_key,
-                hb.name,
-                public_ip.to_string(),
-                hb.local_ip.map(|ip| ip.to_string()),
-                hb.port
-            ],
+            params![user.id, hb.key, hb.name],
             |r| r.get(0),
         )
         .optional()?;
     let Some(id) = id else {
-        return err(StatusCode::CONFLICT, "public key is registered to another user");
+        return err(StatusCode::CONFLICT, "client key is registered to another user");
     };
     tx.execute("DELETE FROM copies WHERE client_id = ?1", [id])?;
     for (name, sha256) in hb.have.iter().filter(|(_, sha256)| valid_hex32(sha256)) {
@@ -576,9 +568,7 @@ async fn announce(
         )?;
     }
     tx.commit()?;
-    Ok(Json(serde_json::json!({
-        "id": id, "username": user.username, "public_ip": public_ip,
-    })))
+    Ok(Json(serde_json::json!({ "id": id, "username": user.username })))
 }
 
 #[derive(Serialize)]
@@ -586,24 +576,22 @@ struct ClientInfo {
     id: i64,
     user: String,
     name: String,
-    public_key: String,
-    public_ip: String,
-    local_ip: Option<String>,
-    port: u16,
     last_seen: i64,
     online: bool,
 }
 
-async fn list_clients(_: AuthUser, State(state): State<AppState>) -> AppResult<Json<Vec<ClientInfo>>> {
+/// The caller's own clients; everyone's for an admin.
+async fn list_clients(user: AuthUser, State(state): State<AppState>) -> AppResult<Json<Vec<ClientInfo>>> {
     let online = state.online_ids();
-    Ok(Json(query_clients(&state.db.lock().unwrap(), &online)?))
+    let mut clients = query_clients(&state.db.lock().unwrap(), &online)?;
+    clients.retain(|c| user.admin || c.user == user.username);
+    Ok(Json(clients))
 }
 
 /// `online` is a JSON array of client ids.
 fn query_clients(conn: &Connection, online: &str) -> rusqlite::Result<Vec<ClientInfo>> {
     let mut stmt = conn.prepare(
-        "SELECT c.id, u.username, c.name, c.public_key, c.public_ip, c.local_ip, c.port,
-                c.last_seen, c.id IN (SELECT value FROM json_each(?1))
+        "SELECT c.id, u.username, c.name, c.last_seen, c.id IN (SELECT value FROM json_each(?1))
          FROM clients c JOIN users u ON u.id = c.user_id
          ORDER BY u.username, c.name, c.id",
     )?;
@@ -612,12 +600,8 @@ fn query_clients(conn: &Connection, online: &str) -> rusqlite::Result<Vec<Client
                 id: r.get(0)?,
                 user: r.get(1)?,
                 name: r.get(2)?,
-                public_key: r.get(3)?,
-                public_ip: r.get(4)?,
-                local_ip: r.get(5)?,
-                port: r.get(6)?,
-                last_seen: r.get(7)?,
-                online: r.get(8)?,
+                last_seen: r.get(3)?,
+                online: r.get(4)?,
             })
         })?
         .collect()
@@ -645,40 +629,37 @@ async fn delete_client(
 struct ModInfo {
     name: String,
     user: String,
-    /// Client id of the canonical source, if one is designated.
+    /// Client id of the computer that publishes the mod, if one is designated.
     host: Option<i64>,
-    /// Ids of online clients that hold the current version and can serve it.
-    sources: Vec<i64>,
+    /// Ids of the clients that hold the current version.
+    holders: Vec<i64>,
     version: Option<String>,
-    /// Hash of the zip the host currently serves; null until first published.
+    /// Hash of the zip the server holds; null until first published.
     sha256: Option<String>,
     size: Option<i64>,
     updated_at: i64,
 }
 
-async fn list_mods(_: AuthUser, State(state): State<AppState>) -> AppResult<Json<Vec<ModInfo>>> {
-    let online = state.online_ids();
-    Ok(Json(query_mods(&state.db.lock().unwrap(), &online)?))
+async fn list_mods(_: AuthUser, State(db): State<Db>) -> AppResult<Json<Vec<ModInfo>>> {
+    Ok(Json(query_mods(&db.lock().unwrap())?))
 }
 
-/// `online` is a JSON array of client ids.
-fn query_mods(conn: &Connection, online: &str) -> rusqlite::Result<Vec<ModInfo>> {
+fn query_mods(conn: &Connection) -> rusqlite::Result<Vec<ModInfo>> {
     let mut stmt = conn.prepare(
         "SELECT m.name, u.username, m.host_client_id, m.version, m.sha256, m.size, m.updated_at,
                 (SELECT json_group_array(cp.client_id)
                  FROM copies cp
-                 WHERE cp.mod_id = m.id AND cp.sha256 = m.sha256
-                   AND cp.client_id IN (SELECT value FROM json_each(?1)))
+                 WHERE cp.mod_id = m.id AND cp.sha256 = m.sha256)
          FROM mods m JOIN users u ON u.id = m.user_id
          ORDER BY m.name",
     )?;
-    stmt.query_map([online], |r| {
-            let sources: String = r.get(7)?;
+    stmt.query_map([], |r| {
+            let holders: String = r.get(7)?;
             Ok(ModInfo {
                 name: r.get(0)?,
                 user: r.get(1)?,
                 host: r.get(2)?,
-                sources: serde_json::from_str(&sources).unwrap_or_default(),
+                holders: serde_json::from_str(&holders).unwrap_or_default(),
                 version: r.get(3)?,
                 sha256: r.get(4)?,
                 size: r.get(5)?,
@@ -714,26 +695,28 @@ async fn register_mod(
 
 async fn delete_mod(
     user: AuthUser,
-    State(db): State<Db>,
+    State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> AppResult<StatusCode> {
-    let deleted = db.lock().unwrap().execute(
-        "DELETE FROM mods WHERE user_id = ?1 AND name = ?2",
-        params![user.id, name],
-    )?;
+    // Held until the file is gone too, so an upload cannot slip in between.
+    let conn = state.db.lock().unwrap();
+    let deleted = conn.execute("DELETE FROM mods WHERE user_id = ?1 AND name = ?2", params![user.id, name])?;
     if deleted == 0 {
         return err(StatusCode::NOT_FOUND, "no such mod of yours");
     }
+    // A name in the database passed `valid_name`, so it is safe in a path.
+    let _ = std::fs::remove_file(zip_path(&state.mods_dir, &name));
     Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
 struct SetHost {
     /// One of the caller's clients, or null to leave the mod without a host.
+    /// What is published stays available either way.
     client_id: Option<i64>,
 }
 
-/// Designate which of the owner's clients is the canonical source of a mod.
+/// Designate which of the owner's clients publishes a mod.
 async fn set_host(
     user: AuthUser,
     State(db): State<Db>,
@@ -752,48 +735,153 @@ async fn set_host(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Where the current zip of the mod called `name` is kept. Only for names
+/// that passed [`valid_name`], which cannot lead out of the directory.
+fn zip_path(mods_dir: &std::path::Path, name: &str) -> PathBuf {
+    mods_dir.join(format!("{name}.zip"))
+}
+
+/// Uploads in progress are written under this prefix, which no mod's file has.
+const UPLOAD_PREFIX: &str = ".upload-";
+
 #[derive(Deserialize)]
-struct Publish {
+struct Upload {
+    /// The uploading client, which must be the mod's host.
     client_id: i64,
+    /// What the body should hash to.
     sha256: String,
-    size: i64,
     version: Option<String>,
 }
 
-/// The hosting client announces what it currently serves.
-async fn publish_version(
+/// Write `body` to `path`, returning its SHA-256 and size. It goes to disk
+/// piece by piece: a mod can be larger than the memory this server may use.
+async fn receive(body: Body, path: &std::path::Path) -> AppResult<(String, u64)> {
+    let mut file = tokio::fs::File::create(path).await?;
+    let mut chunks = body.into_data_stream();
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    while let Some(chunk) = chunks.next().await {
+        let Ok(chunk) = chunk else {
+            return err(StatusCode::BAD_REQUEST, "the upload was cut short");
+        };
+        size += chunk.len() as u64;
+        if size > MAX_MOD_SIZE {
+            return err(StatusCode::PAYLOAD_TOO_LARGE, "mod is too large");
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    Ok((hex::encode(hasher.finalize()), size))
+}
+
+/// The hosting client publishes a new version: the body is the mod's zip,
+/// which replaces the one held so far.
+async fn upload_mod(
     user: AuthUser,
-    State(db): State<Db>,
+    State(state): State<AppState>,
     Path(name): Path<String>,
-    Json(body): Json<Publish>,
+    Query(upload): Query<Upload>,
+    body: Body,
 ) -> AppResult<StatusCode> {
-    if !valid_hex32(&body.sha256) {
+    const NOT_HOST: AppError = AppError::Status(StatusCode::CONFLICT, "that client is not the host of this mod");
+    if !valid_name(&name) {
+        return err(StatusCode::NOT_FOUND, "no such mod");
+    }
+    if !valid_hex32(&upload.sha256) {
         return err(StatusCode::BAD_REQUEST, "sha256 must be 64 lowercase hex chars");
     }
-    if body.size <= 0 {
-        return err(StatusCode::BAD_REQUEST, "size must be positive");
-    }
-    if body.version.as_ref().is_some_and(|v| v.len() > 64) {
+    if upload.version.as_ref().is_some_and(|v| v.len() > 64) {
         return err(StatusCode::BAD_REQUEST, "version too long");
     }
-    let mut conn = db.lock().unwrap();
-    let tx = conn.transaction()?;
-    let updated = tx.execute(
-        "UPDATE mods SET version = ?1, sha256 = ?2, size = ?3, updated_at = unixepoch()
-         WHERE name = ?4 AND user_id = ?5 AND host_client_id = ?6",
-        params![body.version, body.sha256, body.size, name, user.id, body.client_id],
+    // Turn away what cannot be accepted before receiving all of it.
+    let is_host: bool = state.db.lock().unwrap().query_row(
+        "SELECT EXISTS (SELECT 1 FROM mods WHERE name = ?1 AND user_id = ?2 AND host_client_id = ?3)",
+        params![name, user.id, upload.client_id],
+        |r| r.get(0),
     )?;
-    if updated == 0 {
-        return err(StatusCode::CONFLICT, "that client is not the host of this mod");
+    if !is_host {
+        return Err(NOT_HOST);
     }
-    // The host holds what it just published; don't wait for its next announcement.
-    tx.execute(
-        "INSERT OR REPLACE INTO copies (client_id, mod_id, sha256)
-         SELECT ?1, id, ?2 FROM mods WHERE name = ?3",
-        params![body.client_id, body.sha256, name],
-    )?;
-    tx.commit()?;
-    Ok(StatusCode::NO_CONTENT)
+
+    let incoming = state.mods_dir.join(format!("{UPLOAD_PREFIX}{}", new_token()));
+    let stored = match receive(body, &incoming).await {
+        Ok((sha256, size)) => (|| {
+            if sha256 != upload.sha256 {
+                return err(StatusCode::BAD_REQUEST, "the upload does not match its sha256");
+            }
+            if size == 0 {
+                return err(StatusCode::BAD_REQUEST, "the upload is empty");
+            }
+            let mut conn = state.db.lock().unwrap();
+            let tx = conn.transaction()?;
+            // Checked again: the mod may have changed hands during the upload.
+            let updated = tx.execute(
+                "UPDATE mods SET version = ?1, sha256 = ?2, size = ?3, updated_at = unixepoch()
+                 WHERE name = ?4 AND user_id = ?5 AND host_client_id = ?6",
+                params![upload.version, sha256, size as i64, name, user.id, upload.client_id],
+            )?;
+            if updated == 0 {
+                return Err(NOT_HOST);
+            }
+            // The host holds what it just published; don't wait for its next announcement.
+            tx.execute(
+                "INSERT OR REPLACE INTO copies (client_id, mod_id, sha256)
+                 SELECT ?1, id, ?2 FROM mods WHERE name = ?3",
+                params![upload.client_id, sha256, name],
+            )?;
+            // The file and the row change together, under the database lock,
+            // which downloads take too: they never see one without the other.
+            std::fs::rename(&incoming, zip_path(&state.mods_dir, &name))?;
+            tx.commit()?;
+            Ok(StatusCode::NO_CONTENT)
+        })(),
+        Err(e) => Err(e),
+    };
+    if stored.is_err() {
+        let _ = std::fs::remove_file(&incoming);
+    }
+    stored
+}
+
+#[derive(Deserialize)]
+struct Wanted {
+    /// The version the caller expects, so that it is told if there is a newer
+    /// one, rather than receiving something else than it asked for.
+    sha256: Option<String>,
+}
+
+/// The mod's current zip.
+async fn download_mod(
+    _: AuthUser,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Query(wanted): Query<Wanted>,
+) -> AppResult<Response> {
+    let (file, size) = {
+        let conn = state.db.lock().unwrap();
+        let published: Option<(Option<String>, Option<i64>)> = conn
+            .query_row("SELECT sha256, size FROM mods WHERE name = ?1", [&name], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((Some(sha256), Some(size))) = published else {
+            return err(StatusCode::NOT_FOUND, "no such mod, or it is not published yet");
+        };
+        if wanted.sha256.is_some_and(|wanted| wanted != sha256) {
+            return err(StatusCode::CONFLICT, "that is no longer the current version");
+        }
+        // Opened under the lock: this stays the version just looked up even
+        // if an upload replaces the file a moment later.
+        (std::fs::File::open(zip_path(&state.mods_dir, &name))?, size)
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/zip".to_string()),
+            (header::CONTENT_LENGTH, size.to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}.zip\"")),
+        ],
+        Body::from_stream(ReaderStream::new(tokio::fs::File::from_std(file))),
+    )
+        .into_response())
 }
 
 async fn me(user: AuthUser) -> Json<serde_json::Value> {
@@ -870,11 +958,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             println!("{username} is {} an admin", if admin { "now" } else { "no longer" });
         }
-        Cmd::Serve { listen, trust_proxy, client_builds } => {
+        Cmd::Serve { listen, mods, client_builds } => {
+            std::fs::create_dir_all(&mods)?;
+            // Left behind if the server stopped in the middle of an upload.
+            for entry in std::fs::read_dir(&mods)?.flatten() {
+                if entry.file_name().to_string_lossy().starts_with(UPLOAD_PREFIX) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
             let state = AppState {
                 shown: Arc::new(Mutex::new(visible_state(&conn, "[]")?)),
                 db: Arc::new(Mutex::new(conn)),
-                trust_proxy,
+                mods_dir: Arc::new(mods),
                 changes: broadcast::channel(16).0,
                 online: Arc::default(),
                 client_builds: Arc::new(ClientBuilds { dir: client_builds, hashes: Mutex::default() }),
@@ -893,12 +988,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .route("/api/mods", get(list_mods))
                 .route("/api/mods/{name}", put(register_mod).delete(delete_mod))
                 .route("/api/mods/{name}/host", put(set_host))
-                .route("/api/mods/{name}/version", put(publish_version))
+                .route("/api/mods/{name}/zip", get(download_mod).put(upload_mod))
                 .layer(middleware::from_fn_with_state(state.clone(), notify_after_writes))
                 .with_state(state);
             let listener = tokio::net::TcpListener::bind(listen).await?;
             eprintln!("listening on http://{listen}");
-            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
+            axum::serve(listener, app).await?;
         }
     }
     Ok(())

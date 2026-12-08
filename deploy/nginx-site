@@ -12,9 +12,23 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $host;
-        # The server records each client's public address from the last entry here.
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # Mod files, in both directions: allow them their size (the server itself
+    # stops at 256 MiB), and pass them straight through instead of first
+    # collecting each one in a temporary file.
+    location ~ ^/api/mods/[^/]+/zip$ {
+        proxy_pass http://127.0.0.1:3056;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        client_max_body_size 257m;
+        proxy_request_buffering off;
+        proxy_buffering off;
     }
 
     # Server-sent events (the web page's live updates, clients' presence):

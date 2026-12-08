@@ -29,10 +29,8 @@
   th, td { text-align: left; padding: .45rem 1rem .45rem 0; border-bottom: 1px solid var(--line); vertical-align: top; }
   th { font-size: .75rem; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); white-space: nowrap; }
   td:last-child, th:last-child { padding-right: 0; text-align: right; }
-  /* "Hosted by" and "Available from" name other people's computers, so
-     outside the admin view a plain "Available" stands in for them. */
-  body:not(.adminview) #modstable :is(th, td):is(:nth-child(8), :nth-child(9)) { display: none; }
-  body.adminview #modstable :is(th, td):nth-child(7) { display: none; }
+  /* "Hosted by" and "Up to date on" name other people's computers. */
+  body:not(.adminview) #modstable :is(th, td):is(:nth-child(7), :nth-child(8)) { display: none; }
   tbody tr:hover { background: var(--soft); }
 
   button, input {
@@ -82,14 +80,14 @@
   <h2>Mods</h2>
   <p class="muted">In the client's system tray menu, publish a mod under “Host mods from this computer” and choose which ones to receive under “Subscribed mods”.</p>
   <table id="modstable">
-    <thead><tr><th>Mod</th><th>Owner</th><th>Version</th><th>Size</th><th>Updated</th><th>SHA-256</th><th>Available</th><th>Hosted by</th><th>Available from</th><th></th></tr></thead>
+    <thead><tr><th>Mod</th><th>Owner</th><th>Version</th><th>Size</th><th>Updated</th><th>SHA-256</th><th>Hosted by</th><th>Up to date on</th><th></th></tr></thead>
     <tbody id="mods"></tbody>
   </table>
   <p id="nomods" class="muted" hidden>No mods registered yet.</p>
 
   <h2>Clients</h2>
   <table>
-    <thead><tr><th>User</th><th>Computer</th><th>Public address</th><th>LAN address</th><th>Public key</th><th>Last seen</th><th></th></tr></thead>
+    <thead><tr><th>User</th><th>Computer</th><th>Last seen</th><th></th></tr></thead>
     <tbody id="clients"></tbody>
   </table>
   <p id="noclients" class="muted" hidden>No clients have connected yet.</p>
@@ -157,7 +155,6 @@ function fmtTime(t) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} `
     + `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())} (${zone})`;
 }
-const hostPort = (ip, port) => (ip.includes(":") ? `[${ip}]` : ip) + ":" + port;
 
 function el(tag, text, className) {
   const e = document.createElement(tag);
@@ -176,6 +173,13 @@ function button(label, onclick) {
   const b = el("button", label);
   b.onclick = guard(onclick);
   return b;
+}
+
+// The buttons of a table row, leaving out those that do not apply.
+function actions(...buttons) {
+  const span = el("span");
+  span.append(...buttons.filter(Boolean).flatMap(b => [b, " "]));
+  return span;
 }
 
 // Builds a table row from cells that are either strings or DOM nodes.
@@ -232,22 +236,22 @@ async function render() {
       fmtSize(mod.size),
       mod.sha256 ? fmtTime(mod.updated_at) : el("span", "not published yet", "muted"),
       mod.sha256 && shortHex(mod.sha256),
-      mod.sources.length ? "yes" : el("span", "no", "muted"),
       hostCell,
-      mod.sources.length
-        ? mod.sources.map(id => clientById.get(id)?.name ?? "?").join(", ")
-        : mod.sha256 && el("span", "nobody online", "muted"),
-      mod.user === username && button("Delete", async () => {
-        if (!confirm(`Delete ${mod.name}? Clients will remove their synced copies.`)) return;
-        await api(`/api/mods/${mod.name}`, "DELETE");
-        await render();
-      }),
+      mod.holders.length
+        ? mod.holders.map(id => clientById.get(id)?.name ?? "?").join(", ")
+        : mod.sha256 && el("span", "nobody", "muted"),
+      actions(
+        mod.sha256 && button("Download", () => download(`/api/mods/${mod.name}/zip`, `${mod.name}.zip`)),
+        mod.user === username && button("Delete", async () => {
+          if (!confirm(`Delete ${mod.name}? Clients will remove their synced copies.`)) return;
+          await api(`/api/mods/${mod.name}`, "DELETE");
+          await render();
+        })),
     ]);
   }));
 
-  // Other people's clients, in this table and the mods one, are shown only
-  // to admins who ask. This is tidiness, not secrecy: the API gives every
-  // user the full list, as peers need it.
+  // Other people's clients, which the server lists only for admins, are
+  // shown in this table and the mods one only if the admin asks.
   $("adminviewlabel").hidden = !me.admin;
   const showAll = me.admin && $("adminview").checked;
   document.body.classList.toggle("adminview", showAll);
@@ -257,9 +261,6 @@ async function render() {
   $("clients").replaceChildren(...shown.map(c => row([
     c.user,
     el("span", c.name, c.online ? "online" : "offline"),
-    hostPort(c.public_ip, c.port),
-    c.local_ip && hostPort(c.local_ip, c.port),
-    shortHex(c.public_key),
     c.online ? "online" : fmtTime(c.last_seen),
     c.user === username && button("Remove", async () => {
       if (!confirm(`Remove ${c.name}? Mods it hosts are left without a host. It registers again if it is still running.`)) return;

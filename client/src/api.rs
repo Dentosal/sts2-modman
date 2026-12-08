@@ -1,6 +1,6 @@
-//! HTTP client for the coordination server.
+//! HTTP client for the server.
 
-use std::{collections::BTreeMap, io::Read, net::IpAddr, time::Duration};
+use std::{collections::BTreeMap, io::Read, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -9,12 +9,10 @@ use crate::config::Config;
 
 #[derive(Serialize)]
 pub struct Announce<'a> {
-    pub public_key: &'a str,
+    pub key: &'a str,
     pub name: &'a str,
-    pub port: u16,
-    pub local_ip: Option<IpAddr>,
-    /// Mods this client can serve right now: name -> sha256 of its copy.
-    pub have: BTreeMap<&'a str, &'a str>,
+    /// Mods this client holds right now: name -> sha256 of its copy.
+    pub have: &'a BTreeMap<String, String>,
 }
 
 /// What the server tells a client about itself in reply to an announcement.
@@ -22,28 +20,17 @@ pub struct Announce<'a> {
 pub struct Me {
     pub id: i64,
     pub username: String,
-    pub public_ip: IpAddr,
 }
 
 #[derive(Deserialize)]
 pub struct RemoteMod {
     pub name: String,
     pub user: String,
-    /// Client id of the canonical source, which defines the current version.
+    /// Client id of the computer that publishes the mod.
     pub host: Option<i64>,
-    /// Ids of online clients that hold the current version.
-    pub sources: Vec<i64>,
+    /// Hash and size of the zip the server holds; none until first published.
     pub sha256: Option<String>,
     pub size: Option<u64>,
-}
-
-#[derive(Deserialize)]
-pub struct RemoteClient {
-    pub id: i64,
-    pub public_key: String,
-    pub public_ip: IpAddr,
-    pub local_ip: Option<IpAddr>,
-    pub port: u16,
 }
 
 /// A client executable the server offers for download.
@@ -52,14 +39,6 @@ pub struct ClientBuild {
     pub platform: String,
     pub sha256: String,
     pub size: u64,
-}
-
-#[derive(Serialize)]
-pub struct Publish<'a> {
-    pub client_id: i64,
-    pub sha256: &'a str,
-    pub size: u64,
-    pub version: Option<&'a str>,
 }
 
 pub struct Server {
@@ -74,9 +53,9 @@ impl Server {
         Self::with_timeouts(config, Some(Duration::from_secs(30)))
     }
 
-    /// For downloading a client build, which is much larger than anything
-    /// else fetched from the server.
-    pub fn for_download(config: &Config) -> Self {
+    /// For sending or fetching a mod or a client build, which are much larger
+    /// than anything else exchanged with the server.
+    pub fn for_transfer(config: &Config) -> Self {
         Self::with_timeouts(config, Some(Duration::from_secs(15 * 60)))
     }
 
@@ -133,8 +112,8 @@ impl Server {
         Self::check(req.send_json(body))
     }
 
-    /// Register this client, or update its address and what it can serve.
-    /// `None` if the public key is registered to another user.
+    /// Register this client, or update its name and which mods it holds.
+    /// `None` if the key is registered to another user.
     pub fn announce(&self, announce: &Announce) -> Result<Option<Me>> {
         let req = self.agent.put(format!("{}/api/clients", self.base)).header("Authorization", &self.auth);
         let result = req.send_json(announce);
@@ -166,10 +145,6 @@ impl Server {
         self.get("/api/mods")
     }
 
-    pub fn clients(&self) -> Result<Vec<RemoteClient>> {
-        self.get("/api/clients")
-    }
-
     pub fn client_builds(&self) -> Result<Vec<ClientBuild>> {
         self.get("/api/client-builds")
     }
@@ -194,8 +169,31 @@ impl Server {
         Ok(())
     }
 
-    pub fn publish(&self, name: &str, publish: &Publish) -> Result<()> {
-        self.put(&format!("/api/mods/{name}/version"), publish)?;
+    /// Publish `zip`, whose hash is `sha256`, as the current version of a mod
+    /// that the client `client_id` hosts.
+    pub fn upload_mod(&self, name: &str, client_id: i64, sha256: &str, version: Option<&str>, zip: &[u8]) -> Result<()> {
+        let mut req = self
+            .agent
+            .put(format!("{}/api/mods/{name}/zip", self.base))
+            .header("Authorization", &self.auth)
+            .header("Content-Type", "application/zip")
+            .query("client_id", client_id.to_string())
+            .query("sha256", sha256);
+        if let Some(version) = version {
+            req = req.query("version", version);
+        }
+        Self::check(req.send(zip))?;
         Ok(())
+    }
+
+    /// The zip of a mod's current version, provided that is still `sha256`.
+    /// Checking that the bytes match the hash is left to the caller.
+    pub fn download_mod(&self, name: &str, sha256: &str, size: u64) -> Result<Vec<u8>> {
+        let req = self
+            .agent
+            .get(format!("{}/api/mods/{name}/zip", self.base))
+            .header("Authorization", &self.auth)
+            .query("sha256", sha256);
+        Ok(Self::check(req.call())?.with_config().limit(size).read_to_vec()?)
     }
 }

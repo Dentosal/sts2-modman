@@ -1,4 +1,4 @@
-//! Config file, per-account keys and well-known paths.
+//! Config file, per-account client keys and well-known paths.
 
 use std::{
     fs,
@@ -9,8 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const CONFIG_TEMPLATE: &str = r#"# sts2-modman client configuration. Changes apply without a restart, except
-# for listen_port.
+const CONFIG_TEMPLATE: &str = r#"# sts2-modman client configuration. Changes apply without a restart.
 
 # Base URL of the mod server, and your API token. The easy way to set both:
 # press "Copy client config" in the web UI, then choose "Apply config from
@@ -22,15 +21,9 @@ token = ""
 # default Steam library location.
 # mods_dir = "/path/to/Slay the Spire 2/mods"
 
-# TCP port other clients connect to for fetching mods you host. It must be
-# reachable from them: forward it on your router unless you share a network.
-# listen_port = 47822
-
 # Name shown for this computer in the web UI. Defaults to the hostname.
 # name = "desktop"
 "#;
-
-const DEFAULT_LISTEN_PORT: u16 = 47822;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,6 +31,9 @@ pub struct Config {
     pub server: String,
     pub token: String,
     mods_dir: Option<PathBuf>,
+    /// No longer used. Accepted so that a config that set it, when clients
+    /// fetched mods from each other, still loads.
+    #[allow(dead_code)]
     listen_port: Option<u16>,
     name: Option<String>,
 }
@@ -62,10 +58,6 @@ impl Config {
     pub fn account(&self) -> String {
         let digest = Sha256::digest(format!("{}\n{}", self.server_url(), self.token));
         hex::encode(&digest[..8])
-    }
-
-    pub fn listen_port(&self) -> u16 {
-        self.listen_port.unwrap_or(DEFAULT_LISTEN_PORT)
     }
 
     /// The game's mods folder, created if the game is installed but has no mods yet.
@@ -176,19 +168,20 @@ fn default_mods_dir() -> Option<PathBuf> {
     }
 }
 
-/// A long-term X25519 key pair. The public half is registered with the
-/// server; peers use it to authenticate and encrypt connections.
+/// What this client is known to the server by: 32 random bytes, as hex, made
+/// up here and sent with every announcement.
 ///
 /// The server ties a key to the user who registered it, so this computer
-/// keeps one pair per account, in `identities/`. Before that it had a single
-/// pair, in `identity.json`, which goes to whichever account it turns out to
-/// be registered to.
+/// keeps one per account, in `identities/`. Before that it had a single one,
+/// in `identity.json`, which goes to whichever account it turns out to be
+/// registered to.
 #[derive(Serialize, Deserialize)]
 pub struct Identity {
-    #[serde(with = "hex")]
-    pub private: Vec<u8>,
-    #[serde(with = "hex")]
-    pub public: Vec<u8>,
+    /// Named `public` in files written when this was the public half of a
+    /// key pair for connections between clients. Those keep working, so a
+    /// client stays the same one to the server, and the host of its mods.
+    #[serde(alias = "public")]
+    pub key: String,
 }
 
 impl Identity {
@@ -208,8 +201,8 @@ impl Identity {
         }
     }
 
-    /// The key pair to use for `account`, and whether it is known to be that
-    /// account's. If not, it is the single pair from before: try it, then
+    /// The key to use for `account`, and whether it is known to be that
+    /// account's. If not, it is the single one from before: try it, then
     /// either [`adopt`](Self::adopt) it or [`create`](Self::create) another.
     pub fn load(account: &str) -> Result<(Identity, bool)> {
         if let Some(identity) = Self::read(&Self::path(account)?)? {
@@ -221,33 +214,24 @@ impl Identity {
         }
     }
 
-    /// Make a new key pair for `account`, replacing any it had.
+    /// Make a new key for `account`, replacing any it had.
     pub fn create(account: &str) -> Result<Identity> {
-        let pair = crate::p2p::generate_keypair()?;
-        let identity = Identity { private: pair.private, public: pair.public };
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).ok().context("the system has no source of randomness")?;
+        let identity = Identity { key: hex::encode(bytes) };
         let path = Self::path(account)?;
         fs::create_dir_all(path.parent().context("no parent")?)?;
-        let _ = fs::remove_file(&path);
-        write_private(&path, &serde_json::to_vec_pretty(&identity)?)?;
+        fs::write(&path, serde_json::to_vec_pretty(&identity)?)
+            .with_context(|| format!("cannot write {}", path.display()))?;
         Ok(identity)
     }
 
-    /// The single key pair from before turned out to be `account`'s: file it as such.
+    /// The single key from before turned out to be `account`'s: file it as such.
     pub fn adopt(account: &str) -> Result<()> {
         let path = Self::path(account)?;
         fs::create_dir_all(path.parent().context("no parent")?)?;
         fs::rename(Self::legacy_path()?, path).context("cannot move identity.json")
     }
-}
-
-fn write_private(path: &Path, data: &[u8]) -> Result<()> {
-    use std::io::Write;
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)?.write_all(data)?;
-    Ok(())
 }
 
 #[cfg(test)]

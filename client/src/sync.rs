@@ -1,13 +1,11 @@
-//! Syncing: compare this computer's mods with what the server lists, publish
-//! mods this computer hosts, and fetch everything else from any online
-//! computer that has the current version.
+//! Syncing: compare this computer's mods with what the server lists, upload
+//! the mods this computer hosts, and download everything else from the server.
 //!
 //! Nothing here runs on a timer. Mods hosted here are published at startup
 //! and whenever their folder changes on disk. A check (which changes nothing
 //! and only reports what a sync would do) runs when the tray icon is used;
-//! fetching happens only when the user asks. Meanwhile a background
-//! connection to the server keeps this client listed as online so peers can
-//! fetch from it.
+//! downloading happens only when the user asks. Meanwhile a background
+//! connection to the server keeps this client listed as online on the web page.
 //!
 //! Each client chooses which mods it wants: only mods it is subscribed to are
 //! downloaded, and a downloaded mod it unsubscribes from is removed again.
@@ -17,12 +15,9 @@
 //! folders this client installed itself (recorded in `state.json`) are replaced
 //! or removed; a pre-existing folder with the same name is left alone, so a mod
 //! you are developing locally is never overwritten.
-//!
-//! The zip of every mod this client hosts or has downloaded is kept in the
-//! cache folder, so the exact bytes can be served on to other clients.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     fmt, fs,
     io::{Cursor, Write},
     path::{Path, PathBuf},
@@ -38,9 +33,8 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::api::{Announce, Me, Publish, RemoteClient, RemoteMod, Server};
+use crate::api::{Announce, Me, RemoteMod, Server};
 use crate::config::{self, Config, Identity};
-use crate::p2p::{self, Served, Shared};
 use crate::update;
 use crate::watch::Watcher;
 
@@ -51,21 +45,19 @@ struct Installed {
     sha256: String,
 }
 
-/// A mod hosted here, as last zipped into the cache.
+/// A mod hosted here, as last zipped.
 #[derive(Serialize, Deserialize)]
 struct Packed {
     sha256: String,
-    size: u64,
-    version: Option<String>,
     /// The folder's fingerprint when it was zipped; a different one now means
-    /// the folder has changes that are not in the zip.
+    /// the folder has changes that are not in that zip.
     files: Fingerprint,
 }
 
 /// What this client remembers between runs, keyed by folder (= mod) name.
 #[derive(Serialize, Deserialize, Default)]
 struct State {
-    /// Mods installed from peers.
+    /// Mods installed from the server.
     mods: BTreeMap<String, Installed>,
     /// Mods hosted here.
     #[serde(default)]
@@ -98,6 +90,14 @@ impl State {
     fn is_subscribed(&self, name: &str) -> bool {
         self.subscribed.as_ref().is_some_and(|s| s.contains(name))
     }
+
+    /// Which version of which mod this client holds: what it last zipped of
+    /// the mods it hosts, and what it has installed of the others.
+    fn holdings(&self) -> BTreeMap<String, String> {
+        let hosted = self.hosted.iter().map(|(name, packed)| (name.clone(), packed.sha256.clone()));
+        let installed = self.mods.iter().map(|(name, installed)| (name.clone(), installed.sha256.clone()));
+        hosted.chain(installed).collect()
+    }
 }
 
 /// How much a run is allowed to change.
@@ -129,8 +129,7 @@ struct Summary {
     removed: Vec<String>,
     hosting: usize,
     up_to_date: usize,
-    /// Mods that cannot be fetched right now: nothing published, or nobody
-    /// with the current version is online.
+    /// Subscribed mods of which nothing has been published yet.
     waiting: Vec<String>,
     /// Folders that exist locally but were not installed by this client.
     skipped_local: usize,
@@ -172,7 +171,7 @@ impl fmt::Display for Summary {
             parts.push(format!("{} up to date", self.up_to_date));
         }
         if !self.waiting.is_empty() {
-            parts.push(format!("no source online for {}", self.waiting.join(", ")));
+            parts.push(format!("not published yet: {}", self.waiting.join(", ")));
         }
         if self.skipped_local > 0 {
             parts.push(format!("{} local, left alone", self.skipped_local));
@@ -221,102 +220,92 @@ pub struct Outcome {
 
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
-/// The key pair this client currently presents to the server and to peers.
+/// The key this client currently presents to the server.
 struct Key {
     /// [`Config::account`] of the account it is used for.
     account: String,
     identity: Identity,
-    /// Saved as this account's, rather than the pair from before accounts
-    /// had their own, which is only being tried.
+    /// Saved as this account's, rather than the key from before accounts had
+    /// their own, which is only being tried.
     confirmed: bool,
-}
-
-impl Key {
-    fn public(&self) -> String {
-        hex::encode(&self.identity.public)
-    }
 }
 
 /// Registers this client with the server. Shared by the sync worker and the
 /// thread that keeps the client online.
 #[derive(Clone)]
 struct Announcer {
-    /// The key pair in use, once the config has said which account to be.
+    /// The key in use, once the config has said which account to be.
     key: Arc<Mutex<Option<Key>>>,
-    port: u16,
-    shared: Arc<Shared>,
+    /// Which version of which mod this client holds, as of the last sync.
+    have: Arc<Mutex<BTreeMap<String, String>>>,
     /// Id the server gave this client in the latest announcement, 0 before the first.
     client_id: Arc<AtomicI64>,
 }
 
 impl Announcer {
-    /// Tell the server our address and what we can serve right now.
+    /// Tell the server our name and which mods we hold right now.
     fn announce(&self, server: &Server, config: &Config) -> Result<Me> {
-        let have: BTreeMap<String, String> = {
-            let served = self.shared.served.lock().unwrap();
-            served.iter().map(|(name, served)| (name.clone(), served.sha256.clone())).collect()
-        };
+        let have = self.have.lock().unwrap().clone();
         let account = config.account();
-        let announce = |public_key: &str| {
-            server.announce(&Announce {
-                public_key,
-                name: &config.client_name(),
-                port: self.port,
-                local_ip: p2p::local_ip(),
-                have: have.iter().map(|(name, sha256)| (name.as_str(), sha256.as_str())).collect(),
-            })
-        };
-        let mut public_key = self.public_key(&account)?;
-        let me = match announce(&public_key)? {
+        let name = config.client_name();
+        let announce = |key: &str| server.announce(&Announce { key, name: &name, have: &have });
+        let mut key = self.key(&account)?;
+        let me = match announce(&key)? {
             Some(me) => me,
             None => {
                 // The key is another user's: the config has changed accounts
                 // since it was registered. This account gets its own.
-                public_key = self.replace_key(&account, &public_key)?;
-                announce(&public_key)?.context("server: public key is registered to another user")?
+                key = self.replace_key(&account, &key)?;
+                announce(&key)?.context("server: client key is registered to another user")?
             }
         };
-        self.confirm_key(&account, &public_key)?;
+        self.confirm_key(&account, &key)?;
         self.client_id.store(me.id, Ordering::Relaxed);
         Ok(me)
     }
 
-    /// The public key to announce as `account`, switching key pairs if the
-    /// config has changed accounts.
-    fn public_key(&self, account: &str) -> Result<String> {
+    /// The key to announce as `account`, switching keys if the config has
+    /// changed accounts.
+    fn key(&self, account: &str) -> Result<String> {
         let mut key = self.key.lock().unwrap();
         if key.as_ref().is_none_or(|key| key.account != account) {
             let (identity, confirmed) = Identity::load(account)?;
             *key = Some(Key { account: account.to_string(), identity, confirmed });
         }
-        Ok(key.as_ref().map(Key::public).unwrap_or_default())
+        Ok(key.as_ref().map(|key| key.identity.key.clone()).unwrap_or_default())
     }
 
-    /// Give `account` a new key pair in place of `taken`, which the server
-    /// refused, and return its public key. Both threads that announce may be
-    /// refused at once; the second one gets the first one's new key.
+    /// Give `account` a new key in place of `taken`, which the server
+    /// refused, and return it. Both threads that announce may be refused at
+    /// once; the second one gets the first one's new key.
     fn replace_key(&self, account: &str, taken: &str) -> Result<String> {
         let mut key = self.key.lock().unwrap();
-        if key.as_ref().is_none_or(|key| key.account != account || key.public() == taken) {
+        if key.as_ref().is_none_or(|key| key.account != account || key.identity.key == taken) {
             let identity = Identity::create(account)?;
             *key = Some(Key { account: account.to_string(), identity, confirmed: true });
         }
-        Ok(key.as_ref().map(Key::public).unwrap_or_default())
+        Ok(key.as_ref().map(|key| key.identity.key.clone()).unwrap_or_default())
     }
 
-    /// The server accepted `public_key` for `account`: if that was the pair
-    /// from before accounts had their own, it is this account's from now on.
-    fn confirm_key(&self, account: &str, public_key: &str) -> Result<()> {
+    /// The server accepted `accepted` for `account`: if that was the key from
+    /// before accounts had their own, it is this account's from now on.
+    fn confirm_key(&self, account: &str, accepted: &str) -> Result<()> {
         let mut key = self.key.lock().unwrap();
-        if let Some(key) = key.as_mut().filter(|key| !key.confirmed && key.account == account && key.public() == public_key) {
+        let tried = key.as_mut().filter(|key| !key.confirmed && key.account == account && key.identity.key == accepted);
+        if let Some(key) = tried {
             Identity::adopt(account)?;
             key.confirmed = true;
         }
         Ok(())
     }
 
-    fn private_key(&self) -> Option<Vec<u8>> {
-        self.key.lock().unwrap().as_ref().map(|key| key.identity.private.clone())
+    /// Note what this client now holds. Returns whether that is news to the
+    /// server, which is told at the next announcement.
+    fn set_have(&self, have: BTreeMap<String, String>) -> bool {
+        let mut current = self.have.lock().unwrap();
+        let changed = *current != have;
+        *current = have;
+        changed
     }
 
     /// Keep this client listed as online, forever: hold a connection to the
@@ -417,27 +406,17 @@ fn fingerprint(dir: &Path) -> Result<Fingerprint> {
     Ok(out)
 }
 
-fn cache_path(cache_dir: &Path, name: &str) -> PathBuf {
-    cache_dir.join(format!("{name}.zip"))
-}
-
-/// Write via a temporary file so a peer being served never reads half a zip.
-fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, data)?;
-    fs::rename(&tmp, path).with_context(|| format!("cannot write {}", path.display()))
-}
-
-/// Zip a mod folder into the cache. The output depends only on file names and
-/// contents, so the same folder always yields the same hash.
-fn pack(dir: &Path, name: &str, files: Fingerprint, cache_dir: &Path) -> Result<Packed> {
+/// Zip a mod folder. The output depends only on file names and contents, so
+/// the same folder always yields the same hash. Returns the zip and the
+/// version it carries, if any.
+fn pack(dir: &Path, name: &str, files: &Fingerprint) -> Result<(Vec<u8>, Option<String>)> {
     ensure!(!files.is_empty(), "folder is empty");
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
         .last_modified_time(zip::DateTime::default())
         .unix_permissions(0o644);
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    for (rel, ..) in &files {
+    for (rel, ..) in files {
         writer.start_file(rel.as_str(), options)?;
         writer.write_all(&fs::read(dir.join(rel))?)?;
     }
@@ -449,9 +428,7 @@ fn pack(dir: &Path, name: &str, files: Fingerprint, cache_dir: &Path) -> Result<
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')).ok())
         .and_then(|manifest| Some(manifest.get("version")?.as_str()?.chars().take(64).collect()));
-
-    write_atomic(&cache_path(cache_dir, name), &zip)?;
-    Ok(Packed { sha256: hex::encode(Sha256::digest(&zip)), size: zip.len() as u64, version, files })
+    Ok((zip, version))
 }
 
 /// What to offer in the "host" menu: every folder in the mods directory that
@@ -478,44 +455,34 @@ fn hostable_mods(mods_dir: &Path, mods: &[RemoteMod], me: &Me) -> Result<Vec<Cho
 
 pub struct Syncer {
     announcer: Announcer,
-    shared: Arc<Shared>,
     /// Reports changes to the folders of mods hosted here.
     watcher: Watcher,
+    /// Why the last attempt to install a mod failed, by mod name. Kept so
+    /// that later checks, which only see that the update is still waiting,
+    /// can go on saying why.
+    failed: BTreeMap<String, String>,
 }
 
 impl Syncer {
-    /// Start accepting peers, and go online.
+    /// Go online.
     /// `on_hosted_change` is called, from another thread, when the folder of a
     /// mod hosted here has changed and should be published.
     pub fn start(on_hosted_change: impl Fn() + Send + 'static) -> Result<Syncer> {
-        // The port only matters once configured, but the listener must exist
-        // before the first announcement advertises it.
-        let preferred = Config::load().map(|c| c.listen_port()).unwrap_or(0);
-        let (listener, port) = p2p::listen(preferred)?;
-        let shared = Arc::new(Shared::default());
-        let announcer = Announcer {
-            key: Arc::default(),
-            port,
-            shared: shared.clone(),
-            client_id: Arc::default(),
-        };
-        {
-            let (announcer, shared) = (announcer.clone(), shared.clone());
-            thread::spawn(move || p2p::serve(listener, move || announcer.private_key(), shared));
+        let announcer = Announcer { key: Arc::default(), have: Arc::default(), client_id: Arc::default() };
+        // What is held is known from the start, for the announcement that
+        // going online makes.
+        if let Ok((_, state)) = State::load() {
+            announcer.set_have(state.holdings());
         }
         {
             let announcer = announcer.clone();
             thread::spawn(move || announcer.stay_online());
         }
-        Ok(Syncer {
-            announcer,
-            shared,
-            watcher: Watcher::new(on_hosted_change)?,
-        })
+        Ok(Syncer { announcer, watcher: Watcher::new(on_hosted_change)?, failed: BTreeMap::new() })
     }
 
-    /// Make this computer the canonical source of a mod in its mods folder,
-    /// registering the name for the user if needed; or stop being the source.
+    /// Make this computer the one that publishes a mod in its mods folder,
+    /// registering the name for the user if needed; or stop being that.
     pub fn set_host(&mut self, name: &str, host: bool) -> Result<()> {
         let config = Config::load()?;
         let server = Server::new(&config);
@@ -542,7 +509,7 @@ impl Syncer {
 
     /// Replace this program with the build the server hosts.
     pub fn update_client(&self) -> Result<()> {
-        update::install(&Server::for_download(&Config::load()?))
+        update::install(&Server::for_transfer(&Config::load()?))
     }
 
     pub fn run(&mut self, mode: Mode) -> Outcome {
@@ -561,67 +528,19 @@ impl Syncer {
         outcome
     }
 
-    /// Serve exactly what `state` says this client holds: the published zips
-    /// of mods it hosts, plus downloaded mods, as far as the zip is still in
-    /// the cache. Returns whether that differs from what was served before.
-    fn serve(&self, state: &State, cache_dir: &Path) -> bool {
-        let hosted = state.hosted.iter().map(|(name, packed)| (name, &packed.sha256));
-        let downloaded = state.mods.iter().map(|(name, installed)| (name, &installed.sha256));
-        let servable: HashMap<String, Served> = hosted
-            .chain(downloaded)
-            .map(|(name, sha256)| (name.clone(), Served { sha256: sha256.clone(), path: cache_path(cache_dir, name) }))
-            .filter(|(_, served)| served.path.is_file())
-            .collect();
-
-        let mut served = self.shared.served.lock().unwrap();
-        let same = served.len() == servable.len()
-            && servable.iter().all(|(name, new)| served.get(name).is_some_and(|old| old.sha256 == new.sha256));
-        *served = servable;
-        !same
-    }
-
-    /// Download a mod from whichever source answers first with the right bytes.
-    fn fetch(&self, m: &RemoteMod, sha256: &str, size: u64, clients: &[RemoteClient], me: &Me) -> Result<Option<Vec<u8>>> {
-        ensure!(size <= MAX_MOD_SIZE, "mod is too large ({size} bytes)");
-        let mut sources: Vec<&RemoteClient> =
-            clients.iter().filter(|c| c.id != me.id && m.sources.contains(&c.id)).collect();
-        // Prefer the host; the rest are other clients' downloaded copies.
-        sources.sort_by_key(|c| Some(c.id) != m.host);
-        let mut last_error = None;
-        for source in sources {
-            let attempt = hex::decode(&source.public_key).context("bad peer key").and_then(|key| {
-                let addrs = p2p::candidate_addrs(source, me.public_ip);
-                let mine = self.announcer.private_key().context("no key pair yet")?;
-                p2p::fetch(&addrs, &mine, &key, &m.name, sha256, size)
-            });
-            match attempt {
-                Ok(zip) => return Ok(Some(zip)),
-                Err(e) => last_error = Some(e),
-            }
-        }
-        // No error means there was nobody to ask.
-        last_error.map_or(Ok(None), Err)
-    }
-
     fn sync(&mut self, config: &Config, mode: Mode, outcome: &mut Outcome) -> Result<Summary> {
         let mods_dir = config.mods_dir()?;
-        let cache_dir = config::app_dir()?.join("cache");
-        fs::create_dir_all(&cache_dir)?;
         let (state_path, mut state) = State::load()?;
         let save = |state: &State| state.save(&state_path);
+        // Zips were kept here when clients served them to each other.
+        let _ = fs::remove_dir_all(config::app_dir()?.join("cache"));
 
-        self.serve(&state, &cache_dir);
+        self.announcer.set_have(state.holdings());
         let server = Server::new(config);
+        // Mods take longer to send and fetch than the short requests allow.
+        let transfers = Server::for_transfer(config);
         let me = self.announcer.announce(&server, config)?;
-        let clients = server.clients()?;
         let mods = server.mods()?;
-        *self.shared.peers.lock().unwrap() = clients.iter().map(|c| c.public_key.clone()).collect();
-        {
-            // Hand the listener the current server settings, keeping its rate limit.
-            let mut lookup = self.shared.lookup.lock().unwrap();
-            let last = lookup.take().and_then(|(_, last)| last);
-            *lookup = Some((Server::new(config), last));
-        }
 
         let mut summary = Summary::default();
         let is_hosted_here = |m: &RemoteMod| m.host == Some(me.id);
@@ -637,8 +556,7 @@ impl Syncer {
             })
             .collect();
 
-        // Mods hosted here. Watch their folders, so changes get published. The
-        // published zip stays in the cache, and is what peers get, until then.
+        // Mods hosted here. Watch their folders, so changes get published.
         let hosted_names = hosted_here.iter().map(|m| m.name.clone()).collect();
         if let Err(e) = self.watcher.watch(&mods_dir, hosted_names) {
             summary.errors.push(format!("changes will not be published automatically: {e:#}"));
@@ -652,9 +570,9 @@ impl Syncer {
                 let dir = mods_dir.join(&m.name);
                 ensure!(dir.is_dir(), "hosted here, but {} is missing", dir.display());
                 let files = fingerprint(&dir)?;
-                let zipped = state.hosted.get(&m.name).filter(|_| cache_path(&cache_dir, &m.name).is_file());
-                let unchanged = zipped.is_some_and(|z| z.files == files);
-                if unchanged && zipped.map(|z| &z.sha256) == m.sha256.as_ref() {
+                // Unchanged since it was zipped, and that zip is what the server has.
+                let zipped = state.hosted.get(&m.name).filter(|z| z.files == files);
+                if zipped.is_some_and(|z| Some(&z.sha256) == m.sha256.as_ref()) {
                     summary.hosting += 1;
                     return Ok(());
                 }
@@ -662,22 +580,16 @@ impl Syncer {
                     summary.unpublished.push(m.name.clone());
                     return Ok(());
                 }
-                if !unchanged {
-                    state.hosted.insert(m.name.clone(), pack(&dir, &m.name, files, &cache_dir)?);
-                    save(&state)?;
-                }
-                let packed = &state.hosted[&m.name];
+                let (zip, version) = pack(&dir, &m.name, &files)?;
+                let sha256 = hex::encode(Sha256::digest(&zip));
+                state.hosted.insert(m.name.clone(), Packed { sha256: sha256.clone(), files });
+                save(&state)?;
                 // A folder that was only touched zips to the same bytes as before.
-                if m.sha256.as_ref() == Some(&packed.sha256) {
+                if m.sha256.as_ref() == Some(&sha256) {
                     summary.hosting += 1;
                     return Ok(());
                 }
-                server.publish(&m.name, &Publish {
-                    client_id: me.id,
-                    sha256: &packed.sha256,
-                    size: packed.size,
-                    version: packed.version.as_deref(),
-                })?;
+                transfers.upload_mod(&m.name, me.id, &sha256, version.as_deref(), &zip)?;
                 summary.published.push(m.name.clone());
                 Ok(())
             })();
@@ -690,10 +602,8 @@ impl Syncer {
         if state.hosted.len() != before {
             save(&state)?;
         }
-        // Peers get a newly published version while our own downloads run.
-        self.serve(&state, &cache_dir);
 
-        // Everything else: fetch if our copy is missing or stale.
+        // Everything else: download if our copy is missing or stale.
         for m in others {
             let installed = state.mods.get(&m.name);
             let exists = mods_dir.join(&m.name).exists();
@@ -725,33 +635,33 @@ impl Syncer {
             };
             if exists && installed.is_some_and(|i| i.sha256 == *sha256) {
                 summary.up_to_date += 1;
+                self.failed.remove(&m.name);
                 continue;
             }
             if mode != Mode::Full {
-                let obtainable = m.sources.iter().any(|id| *id != me.id);
-                if obtainable { &mut summary.available } else { &mut summary.waiting }.push(m.name.clone());
+                summary.available.push(m.name.clone());
+                // Still not installed after a sync that tried: keep saying why.
+                summary.errors.extend(self.failed.get(&m.name).cloned());
                 continue;
             }
-            let fetched = self.fetch(m, sha256, size, &clients, &me).and_then(|zip| {
-                let Some(zip) = zip else { return Ok(false) };
-                install(&mods_dir, &m.name, &zip)?;
-                // Keep the zip so this client can pass the mod on. Failing to
-                // only costs the group a source, so the install still counts.
-                let cached = cache_path(&cache_dir, &m.name);
-                if write_atomic(&cached, &zip).is_err() {
-                    // Never leave an older zip behind under the new hash.
-                    let _ = fs::remove_file(&cached);
-                }
-                Ok(true)
-            });
-            match fetched {
-                Ok(true) => {
+            let installing = (|| {
+                ensure!(size <= MAX_MOD_SIZE, "mod is too large ({size} bytes)");
+                let zip = transfers.download_mod(&m.name, sha256, size)?;
+                ensure!(hex::encode(Sha256::digest(&zip)) == *sha256, "the download is corrupt");
+                install(&mods_dir, &m.name, &zip)
+            })();
+            match installing {
+                Ok(()) => {
                     state.mods.insert(m.name.clone(), Installed { sha256: sha256.clone() });
                     save(&state)?;
+                    self.failed.remove(&m.name);
                     summary.updated.push(m.name.clone());
                 }
-                Ok(false) => summary.waiting.push(m.name.clone()),
-                Err(e) => summary.errors.push(format!("{}: {e:#}", m.name)),
+                Err(e) => {
+                    let error = format!("{}: {e:#}", m.name);
+                    self.failed.insert(m.name.clone(), error.clone());
+                    summary.errors.push(error);
+                }
             }
         }
 
@@ -773,19 +683,9 @@ impl Syncer {
             }
         }
 
-        // Serve what we now hold, and tell the server if that changed, so
-        // peers can find this client as a source.
-        if self.serve(&state, &cache_dir) {
+        // Tell the server if what we hold has changed, for the web page.
+        if self.announcer.set_have(state.holdings()) {
             self.announcer.announce(&server, config)?;
-        }
-        // Drop cached zips nothing refers to any more.
-        let served = self.shared.served.lock().unwrap();
-        for entry in fs::read_dir(&cache_dir)?.flatten() {
-            let path = entry.path();
-            let known = path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|name| served.contains_key(name));
-            if !known || path.extension().is_none_or(|ext| ext != "zip") {
-                let _ = fs::remove_file(&path);
-            }
         }
         Ok(summary)
     }

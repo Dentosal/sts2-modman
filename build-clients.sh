@@ -53,8 +53,6 @@ package_app() {
     <!-- Menu bar only: no dock icon. -->
     <key>LSUIElement</key>
     <true/>
-    <key>NSLocalNetworkUsageDescription</key>
-    <string>Mod files are exchanged directly with other computers, including ones on your network.</string>
 </dict>
 </plist>
 EOF

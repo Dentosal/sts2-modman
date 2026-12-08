@@ -1,11 +1,11 @@
-//! System tray client: keeps mods in sync with the group, peer to peer.
+//! System tray client: keeps mods in sync with the group, through the server.
 //!
 //! Nothing runs on a timer. Mods hosted here are published when their files
 //! change; the tray checks for updates to the mods this client is subscribed
 //! to when its icon is hovered or clicked, and "Sync now" installs them.
 //!
 //! `modman-client --once` does a single sync and exits. `--headless` runs
-//! without the tray: it stays online to serve peers, publishes hosted mods as
+//! without the tray: it stays listed as online, publishes hosted mods as
 //! they change, prints each status, and takes commands on stdin, one per
 //! line: `check`, `sync`, `host NAME`, `unhost NAME`, `subscribe NAME`,
 //! `unsubscribe NAME`, `update`.
@@ -16,7 +16,6 @@
 mod api;
 mod autostart;
 mod config;
-mod p2p;
 mod sync;
 mod update;
 mod watch;
