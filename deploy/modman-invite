@@ -1,0 +1,7 @@
+#!/bin/sh
+# /usr/local/bin/modman-invite: print a signup link for a new user.
+# Usage: modman-invite USERNAME
+exec runuser -u modman -- env \
+    MODMAN_DB=/var/lib/modman/modman.sqlite3 \
+    MODMAN_BASE_URL=https://sts2.dento.fi \
+    /opt/modman/bin/modman-server invite "$@"

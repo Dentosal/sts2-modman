@@ -79,3 +79,29 @@ are what Rust calls them (`std::env::consts::OS` and `ARCH`). To support
 another platform, build the client for it and add the file under that name; to
 have the script do it, add a line to the `builds` list at the top of
 `build-clients.sh`.
+
+## Deploying the server
+
+The server runs at <https://sts2.dento.fi> as the systemd service `modman`,
+behind nginx. The files in `deploy/` are the ones installed there:
+
+| File | Installed as |
+| --- | --- |
+| `deploy/modman.service` | `/etc/systemd/system/modman.service` |
+| `deploy/nginx-site` | `/etc/nginx/sites-available/modman` (certbot then adds HTTPS) |
+| `deploy/modman-invite` | `/usr/local/bin/modman-invite` |
+
+The binary is `/opt/modman/bin/modman-server`; the database and the client
+builds are in `/var/lib/modman`.
+
+The machine is too small to compile on, so build a static binary on macOS
+(one-time setup: `brew install filosottile/musl-cross/musl-cross` and
+`rustup target add x86_64-unknown-linux-musl`):
+
+```sh
+./deploy/deploy.sh           # build and install the server, then restart it
+./deploy/deploy.sh clients   # build and upload the client binaries
+```
+
+To invite someone, run `ssh root@sts2.dento.fi modman-invite USERNAME` and
+send them the link it prints.

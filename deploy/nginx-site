@@ -1,0 +1,33 @@
+# /etc/nginx/sites-available/modman (symlinked into sites-enabled).
+# Installed as HTTP only; `certbot --nginx -d sts2.dento.fi` then adds the 443 listener and the redirect.
+
+server {
+    server_name sts2.dento.fi;
+
+    listen 80;
+    listen [::]:80;
+
+    location / {
+        proxy_pass http://127.0.0.1:3056;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        # The server records each client's public address from the last entry here.
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # Server-sent events (the web page's live updates, clients' presence):
+    # pass each event through at once, and keep idle streams open.
+    location ~ ^/api/(events|clients/[0-9]+/presence)$ {
+        proxy_pass http://127.0.0.1:3056;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 1h;
+    }
+}
