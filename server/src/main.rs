@@ -50,7 +50,7 @@ enum Cmd {
         /// Directory of client builds to offer for download and self-update,
         /// one file per platform, named modman-client-<os>-<arch>[.exe], e.g.
         /// modman-client-macos-aarch64 or modman-client-windows-x86_64.exe
-        #[arg(long, env = "MODMAN_CLIENT_BUILDS", default_value = "client-builds")]
+        #[arg(long, env = "MODMAN_CLIENT_BUILDS", default_value = "builds")]
         client_builds: PathBuf,
     },
     /// Create a single-use signup link for a new user and print it

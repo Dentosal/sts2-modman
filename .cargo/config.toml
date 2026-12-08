@@ -1,0 +1,6 @@
+# Cross-compiling the Windows client from macOS or Linux. Needs the MinGW-w64
+# toolchain (macOS: brew install mingw-w64). See build-clients.sh.
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+# Link the C runtime statically, so the .exe needs no MinGW DLLs alongside it.
+rustflags = ["-C", "target-feature=+crt-static"]
