@@ -34,8 +34,9 @@ pub fn available(server: &Server) -> Result<bool> {
 }
 
 /// Download the server's build and put it in place of the running executable.
-/// It takes effect at the next start; see [`restart`].
-pub fn install(server: &Server) -> Result<()> {
+/// It takes effect at the next start; see [`restart`]. `report` is given the
+/// download's progress, as status text.
+pub fn install(server: &Server, report: &dyn Fn(String)) -> Result<()> {
     let platform = platform();
     let builds = server.client_builds()?;
     let Some(build) = builds.iter().find(|b| b.platform == platform) else {
@@ -44,7 +45,8 @@ pub fn install(server: &Server) -> Result<()> {
     if build.sha256 == running_sha256()? {
         bail!("already up to date");
     }
-    let data = server.download_client_build(&platform, build.size)?;
+    let progress = crate::sync::meter(report, "Downloading client update", build.size);
+    let data = server.download_client_build(&platform, build.size, &progress)?;
     if hex::encode(Sha256::digest(&data)) != build.sha256 {
         bail!("the downloaded update is corrupt");
     }

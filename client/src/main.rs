@@ -38,6 +38,8 @@ use sync::{Choice, Mode, Outcome, Syncer};
 enum UserEvent {
     Menu(MenuEvent),
     Synced(Outcome),
+    /// How an upload or download is going, to show until the run is over.
+    Progress(String),
 }
 
 /// Sent to the sync worker.
@@ -97,6 +99,7 @@ fn worker(
     to_self: Option<mpsc::Sender<Request>>,
     first: Mode,
     report: impl Fn(Outcome),
+    progress: sync::Report,
 ) {
     let mut syncer = None;
     let mut next = Some(first);
@@ -108,7 +111,7 @@ fn worker(
             if syncer.is_none() {
                 let to_self = to_self.clone();
                 let on_hosted_change = move || drop(to_self.as_ref().map(|tx| tx.send(Request::Publish)));
-                syncer = Syncer::start(on_hosted_change).map_err(|e| note = Some(format!("Error: {e:#}"))).ok();
+                syncer = Syncer::start(on_hosted_change, progress.clone()).map_err(|e| note = Some(format!("Error: {e:#}"))).ok();
             }
             let mut outcome = syncer.as_mut().map(|s| s.run(mode)).unwrap_or_default();
             // A failed request is shown ahead of the regular status.
@@ -201,6 +204,12 @@ impl ModMenu {
     }
 }
 
+/// Without the tray, transfers' progress goes to stderr, apart from the
+/// statuses on stdout.
+fn progress_to_stderr() -> sync::Report {
+    Arc::new(|text: String| eprintln!("{text}"))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let print = |outcome: Outcome| {
@@ -224,7 +233,7 @@ fn main() {
     if args.iter().any(|a| a == "--once") {
         // With no sender left the worker returns after its first run.
         let (_, requests) = mpsc::channel();
-        return worker(requests, None, Mode::Full, print);
+        return worker(requests, None, Mode::Full, print, progress_to_stderr());
     }
     if args.iter().any(|a| a == "--headless") {
         let (to_worker, requests) = mpsc::channel();
@@ -245,7 +254,7 @@ fn main() {
                 let _ = commands.send(request);
             }
         });
-        return worker(requests, Some(to_worker), Mode::Publish, print);
+        return worker(requests, Some(to_worker), Mode::Publish, print, progress_to_stderr());
     }
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
@@ -266,9 +275,13 @@ fn main() {
     let proxy = event_loop.create_proxy();
     let to_self = to_worker.clone();
     thread::spawn(move || {
+        let progress: sync::Report = {
+            let proxy = proxy.clone();
+            Arc::new(move |text: String| drop(proxy.send_event(UserEvent::Progress(text))))
+        };
         worker(requests, Some(to_self), Mode::Publish, |outcome| {
             let _ = proxy.send_event(UserEvent::Synced(outcome));
-        })
+        }, progress)
     });
 
     // Look for updates as the user reaches for the menu. Hovering comes first,
@@ -328,6 +341,12 @@ fn main() {
                 #[cfg(not(target_os = "macos"))]
                 let builder = builder.with_icon(icon());
                 tray = Some(builder.build().expect("create tray icon"));
+            }
+            Event::UserEvent(UserEvent::Progress(text)) => {
+                if let Some(tray) = &tray {
+                    let _ = tray.set_tooltip(Some(format!("sts2-modman: {text}")));
+                }
+                status_item.set_text(&text);
             }
             Event::UserEvent(UserEvent::Synced(outcome)) => {
                 if let Some(tray) = &tray {

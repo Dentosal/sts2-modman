@@ -149,12 +149,14 @@ impl Server {
         self.get("/api/client-builds")
     }
 
-    pub fn download_client_build(&self, platform: &str, size: u64) -> Result<Vec<u8>> {
+    /// The executable of the client build for `platform`. `progress` is told
+    /// how many bytes have arrived, as they do.
+    pub fn download_client_build(&self, platform: &str, size: u64, progress: &dyn Fn(u64)) -> Result<Vec<u8>> {
         let req = self
             .agent
             .get(format!("{}/api/client-builds/{platform}", self.base))
             .header("Authorization", &self.auth);
-        Ok(Self::check(req.call())?.with_config().limit(size).read_to_vec()?)
+        read_counting(Self::check(req.call())?, size, progress)
     }
 
     /// Claim a mod name for this user. Succeeds if they already own it.
@@ -170,30 +172,82 @@ impl Server {
     }
 
     /// Publish `zip`, whose hash is `sha256`, as the current version of a mod
-    /// that the client `client_id` hosts.
-    pub fn upload_mod(&self, name: &str, client_id: i64, sha256: &str, version: Option<&str>, zip: &[u8]) -> Result<()> {
+    /// that the client `client_id` hosts. `progress` is told how many bytes
+    /// have been sent, as they go.
+    pub fn upload_mod(
+        &self,
+        name: &str,
+        client_id: i64,
+        sha256: &str,
+        version: Option<&str>,
+        zip: &[u8],
+        progress: &dyn Fn(u64),
+    ) -> Result<()> {
         let mut req = self
             .agent
             .put(format!("{}/api/mods/{name}/zip", self.base))
             .header("Authorization", &self.auth)
             .header("Content-Type", "application/zip")
+            // Sent as it is read, which would otherwise make it chunked.
+            .header("Content-Length", zip.len().to_string())
             .query("client_id", client_id.to_string())
             .query("sha256", sha256);
         if let Some(version) = version {
             req = req.query("version", version);
         }
-        Self::check(req.send(zip))?;
+        let mut body = Counting { data: zip, sent: 0, progress };
+        Self::check(req.send(ureq::SendBody::from_reader(&mut body)))?;
         Ok(())
     }
 
     /// The zip of a mod's current version, provided that is still `sha256`.
     /// Checking that the bytes match the hash is left to the caller.
-    pub fn download_mod(&self, name: &str, sha256: &str, size: u64) -> Result<Vec<u8>> {
+    /// `progress` is told how many bytes have arrived, as they do.
+    pub fn download_mod(&self, name: &str, sha256: &str, size: u64, progress: &dyn Fn(u64)) -> Result<Vec<u8>> {
         let req = self
             .agent
             .get(format!("{}/api/mods/{name}/zip", self.base))
             .header("Authorization", &self.auth)
             .query("sha256", sha256);
-        Ok(Self::check(req.call())?.with_config().limit(size).read_to_vec()?)
+        read_counting(Self::check(req.call())?, size, progress)
+    }
+}
+
+/// Pieces a transfer is counted in.
+const PIECE: usize = 64 * 1024;
+
+/// Read a response body of at most `size` bytes, telling `progress` the
+/// number read so far after every piece.
+fn read_counting(mut body: ureq::Body, size: u64, progress: &dyn Fn(u64)) -> Result<Vec<u8>> {
+    let mut reader = body.with_config().limit(size).reader();
+    let mut data = Vec::with_capacity(size as usize);
+    let mut piece = vec![0u8; PIECE];
+    loop {
+        let n = reader.read(&mut piece)?;
+        if n == 0 {
+            return Ok(data);
+        }
+        data.extend_from_slice(&piece[..n]);
+        progress(data.len() as u64);
+    }
+}
+
+/// A request body that reports how much of it has been sent.
+struct Counting<'a> {
+    data: &'a [u8],
+    sent: usize,
+    progress: &'a dyn Fn(u64),
+}
+
+impl Read for Counting<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let rest = &self.data[self.sent..];
+        let n = rest.len().min(buf.len()).min(PIECE);
+        buf[..n].copy_from_slice(&rest[..n]);
+        self.sent += n;
+        if n > 0 {
+            (self.progress)(self.sent as u64);
+        }
+        Ok(n)
     }
 }

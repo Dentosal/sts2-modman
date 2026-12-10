@@ -17,6 +17,7 @@
 //! you are developing locally is never overwritten.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fmt, fs,
     io::{Cursor, Write},
@@ -26,7 +27,7 @@ use std::{
         atomic::{AtomicI64, Ordering},
     },
     thread,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -453,8 +454,38 @@ fn hostable_mods(mods_dir: &Path, mods: &[RemoteMod], me: &Me) -> Result<Vec<Cho
     Ok(hostable.into_iter().map(|(name, ticked)| Choice { label: name.clone(), name, ticked }).collect())
 }
 
+/// Shows how a transfer is going, as status text. Called from the sync worker.
+pub type Report = Arc<dyn Fn(String) + Send + Sync>;
+
+/// How often at most a transfer's progress is reported.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Formats a byte count in MiB, as the status shows it.
+fn mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+/// A progress callback for a transfer of `total` bytes, which hands `report`
+/// lines like "Downloading X: 42% (3.9 of 9.4 MiB)". It speaks when the
+/// percentage changes, but not more often than a few times a second, except
+/// to say that the transfer is complete.
+pub fn meter<'a>(report: &'a dyn Fn(String), what: &'a str, total: u64) -> impl Fn(u64) + 'a {
+    let last: Cell<Option<(Instant, u64)>> = Cell::new(None);
+    move |done| {
+        let percent = done.min(total) * 100 / total.max(1);
+        let quiet = last.get().is_some_and(|(at, shown)| shown == percent || at.elapsed() < PROGRESS_INTERVAL);
+        if quiet && done < total {
+            return;
+        }
+        last.set(Some((Instant::now(), percent)));
+        report(format!("{what}: {percent}% ({} of {})", mib(done), mib(total)));
+    }
+}
+
 pub struct Syncer {
     announcer: Announcer,
+    /// Shows how uploads and downloads are going.
+    report: Report,
     /// Reports changes to the folders of mods hosted here.
     watcher: Watcher,
     /// Why the last attempt to install a mod failed, by mod name. Kept so
@@ -467,7 +498,8 @@ impl Syncer {
     /// Go online.
     /// `on_hosted_change` is called, from another thread, when the folder of a
     /// mod hosted here has changed and should be published.
-    pub fn start(on_hosted_change: impl Fn() + Send + 'static) -> Result<Syncer> {
+    /// `report` is given the progress of uploads and downloads.
+    pub fn start(on_hosted_change: impl Fn() + Send + 'static, report: Report) -> Result<Syncer> {
         let announcer = Announcer { key: Arc::default(), have: Arc::default(), client_id: Arc::default() };
         // What is held is known from the start, for the announcement that
         // going online makes.
@@ -478,7 +510,7 @@ impl Syncer {
             let announcer = announcer.clone();
             thread::spawn(move || announcer.stay_online());
         }
-        Ok(Syncer { announcer, watcher: Watcher::new(on_hosted_change)?, failed: BTreeMap::new() })
+        Ok(Syncer { announcer, report, watcher: Watcher::new(on_hosted_change)?, failed: BTreeMap::new() })
     }
 
     /// Make this computer the one that publishes a mod in its mods folder,
@@ -509,7 +541,7 @@ impl Syncer {
 
     /// Replace this program with the build the server hosts.
     pub fn update_client(&self) -> Result<()> {
-        update::install(&Server::for_transfer(&Config::load()?))
+        update::install(&Server::for_transfer(&Config::load()?), &*self.report)
     }
 
     pub fn run(&mut self, mode: Mode) -> Outcome {
@@ -589,7 +621,9 @@ impl Syncer {
                     summary.hosting += 1;
                     return Ok(());
                 }
-                transfers.upload_mod(&m.name, me.id, &sha256, version.as_deref(), &zip)?;
+                let what = format!("Uploading {}", m.name);
+                let progress = meter(&*self.report, &what, zip.len() as u64);
+                transfers.upload_mod(&m.name, me.id, &sha256, version.as_deref(), &zip, &progress)?;
                 summary.published.push(m.name.clone());
                 Ok(())
             })();
@@ -646,7 +680,9 @@ impl Syncer {
             }
             let installing = (|| {
                 ensure!(size <= MAX_MOD_SIZE, "mod is too large ({size} bytes)");
-                let zip = transfers.download_mod(&m.name, sha256, size)?;
+                let what = format!("Downloading {}", m.name);
+                let progress = meter(&*self.report, &what, size);
+                let zip = transfers.download_mod(&m.name, sha256, size, &progress)?;
                 ensure!(hex::encode(Sha256::digest(&zip)) == *sha256, "the download is corrupt");
                 install(&mods_dir, &m.name, &zip)
             })();

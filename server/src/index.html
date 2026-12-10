@@ -41,7 +41,9 @@
   button { cursor: pointer; }
   button:hover { border-color: var(--accent); }
   button:active { background: var(--soft); }
+  button:disabled { opacity: .5; cursor: default; border-color: var(--line); }
   td button { padding: .1rem .55rem; font-size: .85rem; }
+  progress { width: 7rem; margin: 0 .5rem; vertical-align: middle; accent-color: var(--accent); }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
   code { font: .85em ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--soft); padding: .1em .35em; border-radius: 4px; }
@@ -196,14 +198,66 @@ function guard(fn) {
   };
 }
 
+// Downloads in progress, by path, and their progress bars. The page is
+// re-rendered whenever anything changes, so the bars are kept here and put
+// back next to the new buttons.
+const downloading = new Map();
+
+// A button that downloads `path`, followed by its progress bar while it does.
+function downloadButton(label, path, filename) {
+  const b = button(label, () => download(path, filename));
+  b.dataset.download = path;
+  const span = el("span");
+  span.append(b);
+  if (downloading.has(path)) {
+    b.disabled = true;
+    span.append(downloading.get(path));
+  }
+  return span;
+}
+
+const buttonsFor = path => [...document.querySelectorAll("button[data-download]")].filter(b => b.dataset.download === path);
+
 // Downloads need the Authorization header, so a plain link won't do.
 async function download(path, filename) {
-  const res = await api(path);
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(await res.blob());
-  a.download = filename;
-  a.click();
-  URL.revokeObjectURL(a.href);
+  if (downloading.has(path)) return;
+  // Without a value, the bar shows activity of unknown extent until the size is known.
+  const bar = el("progress");
+  downloading.set(path, bar);
+  for (const b of buttonsFor(path)) {
+    b.disabled = true;
+    b.after(bar);
+  }
+  try {
+    const res = await api(path);
+    const total = Number(res.headers.get("Content-Length")) || 0;
+    if (total) {
+      bar.max = total;
+      bar.value = 0;
+    }
+    const reader = res.body.getReader();
+    const chunks = [];
+    let received = 0;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      received += value.length;
+      if (total) {
+        bar.value = received;
+        bar.title = `${Math.floor(received / total * 100)}% (${fmtSize(received)} of ${fmtSize(total)})`;
+      }
+    }
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob(chunks));
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  } finally {
+    downloading.delete(path);
+    bar.remove();
+    for (const b of buttonsFor(path)) b.disabled = false;
+  }
 }
 
 async function render() {
@@ -212,9 +266,9 @@ async function render() {
   $("builds").replaceChildren(...(builds.length
     ? builds.flatMap(b => [
         // A build with a package is installed from that: on macOS, the app.
-        button(`${b.platform} (${fmtSize(b.size)})`, () => b.package
-          ? download(`/api/client-builds/${b.platform}/package`, b.package)
-          : download(`/api/client-builds/${b.platform}`, b.file)),
+        b.package
+          ? downloadButton(`${b.platform} (${fmtSize(b.size)})`, `/api/client-builds/${b.platform}/package`, b.package)
+          : downloadButton(`${b.platform} (${fmtSize(b.size)})`, `/api/client-builds/${b.platform}`, b.file),
         " ",
       ])
     : [el("span", "No client builds are hosted on this server.", "muted")]));
@@ -241,7 +295,7 @@ async function render() {
         ? mod.holders.map(id => clientById.get(id)?.name ?? "?").join(", ")
         : mod.sha256 && el("span", "nobody", "muted"),
       actions(
-        mod.sha256 && button("Download", () => download(`/api/mods/${mod.name}/zip`, `${mod.name}.zip`)),
+        mod.sha256 && downloadButton("Download", `/api/mods/${mod.name}/zip`, `${mod.name}.zip`),
         mod.user === username && button("Delete", async () => {
           if (!confirm(`Delete ${mod.name}? Clients will remove their synced copies.`)) return;
           await api(`/api/mods/${mod.name}`, "DELETE");
